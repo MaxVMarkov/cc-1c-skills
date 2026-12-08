@@ -98,7 +98,7 @@ const FAMILIES = [
           'meta-edit', 'meta-remove', 'mxl-compile', 'role-compile', 'role-edit', 'skd-compile', 'skd-edit',
           'subsystem-compile', 'subsystem-edit', 'template-add', 'xdto-compile', 'xdto-edit'],
         // access-profiles и db-sql-read — форковые навыки только с PS-портом
-        consumersPs1: ['access-profiles', 'db-sql-read'] },
+        consumersPs1: ['access-profiles', 'db-sql-read', 'com-query', 'db-version'] },
     ],
   },
   {
@@ -481,7 +481,8 @@ const FAMILIES = [
       // db-run запускает Предприятие и не ждёт процесс — общей обвязки запуска не использует.
       { id: 'base', authority: 'db-create',
         consumers: ['db-dump-cf', 'db-dump-dt', 'db-dump-xml', 'db-load-cf', 'db-load-dt', 'db-load-git',
-          'db-load-xml', 'db-repo', 'db-update', 'epf-build', 'epf-dump', 'db-cfe-admin'] },
+          'db-load-xml', 'db-repo', 'db-update', 'epf-build', 'epf-dump', 'db-cfe-admin'],
+        consumersPs1: ['db-version'] },
     ],
   },
   {
@@ -489,7 +490,8 @@ const FAMILIES = [
     variants: [
       { id: 'base', authority: 'db-create',
         consumers: ['db-dump-cf', 'db-dump-dt', 'db-dump-xml', 'db-load-cf', 'db-load-dt', 'db-load-git',
-          'db-load-xml', 'db-repo', 'db-update', 'epf-build', 'epf-dump', 'db-cfe-admin'] },
+          'db-load-xml', 'db-repo', 'db-update', 'epf-build', 'epf-dump', 'db-cfe-admin'],
+        consumersPs1: ['db-version'] },
     ],
   },
   {

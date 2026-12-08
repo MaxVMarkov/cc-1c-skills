@@ -129,6 +129,12 @@ function Get-BslMarkerKind {
 
 # Parse interceptor annotations present in a module. Type is normalized to the Russian spelling
 # so everything downstream stays single-language; Raw keeps what the file actually says.
+# Accepted spellings (all seen in real dumps; -match is case-insensitive):
+#   &Вместо("Метод")              — current form
+#   &вместо ("Процедура Метод")   — old form with a space and the keyword inside the literal
+#   //&После("Метод")             — an annotation whose declaration is commented out
+# The BOM sits in the very first line of a dump file and is not whitespace, so it is trimmed too.
+# Commented interceptors are reported with Commented=$true: they never fire at runtime.
 function Get-Interceptors {
 	param($lines)
 	$kw = $script:bslKw
@@ -140,14 +146,20 @@ function Get-Interceptors {
 		$norm[$kw.ru[$k].ToLower()] = $kw.ru[$k]
 		$norm[$kw.en[$k].ToLower()] = $kw.ru[$k]
 	}
-	$re = '^&(' + ($alt -join '|') + ')\("([^"]+)"\)'
+	$decl = '(?:(?:' + (@($kw.ru.Proc, $kw.en.Proc, $kw.ru.Func, $kw.en.Func) -join '|') + ')\s+)'
+	$ann = '^\s*&(' + ($alt -join '|') + ')\s*\(\s*"(?:' + $decl + ')?([^"]+)"\s*\)'
+	$com = '^\s*//\s*&(' + ($alt -join '|') + ')\s*\(\s*"(?:' + $decl + ')?([^"]+)"\s*\)'
 	$result = @()
 	for ($i = 0; $i -lt $lines.Count; $i++) {
-		$t = $lines[$i].Trim()
-		if ($t -match $re) {
-			$raw = $Matches[1]
-			$result += @{ Type = $norm[$raw.ToLower()]; Raw = $raw; Method = $Matches[2]; Line = $i }
-		}
+		$t = $lines[$i].TrimStart([char]0xFEFF).Trim()
+		if ($t -match $ann) { $raw = $Matches[1]; $method = $Matches[2]; $commented = $false }
+		elseif ($t -match $com) { $raw = $Matches[1]; $method = $Matches[2]; $commented = $true }
+		else { continue }
+		# Old dumps carry the keyword inside the literal: &вместо ("Процедура Метод"). Platform 8.5
+		# rejects that form at applicability check, so it is reported separately (Legacy=$true).
+		# This match overwrites $Matches, hence the captures above are already in locals.
+		$legacy = ($t -match '"\s*(Процедура|Функция|Procedure|Function)\s+')
+		$result += @{ Type = $norm[$raw.ToLower()]; Raw = $raw; Method = $method; Line = $i; Commented = $commented; Legacy = $legacy }
 	}
 	return $result
 }

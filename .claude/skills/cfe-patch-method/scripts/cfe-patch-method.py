@@ -514,6 +514,12 @@ def extract_method(lines, method_name):
 
 # Parse interceptor annotations present in a module. Type is normalized to the Russian spelling
 # so everything downstream stays single-language; raw keeps what the file actually says.
+# Accepted spellings (all seen in real dumps; matching is case-insensitive):
+#   &Вместо("Метод")              — current form
+#   &вместо ("Процедура Метод")   — old form with a space and the keyword inside the literal
+#   //&После("Метод")             — an annotation whose declaration is commented out
+# The BOM sits in the very first line of a dump file and is not whitespace, so it is stripped too.
+# Commented interceptors are reported with commented=True: they never fire at runtime.
 def get_interceptors(lines):
     kw = BSL_KW
     keys = ("Before", "After", "Control", "Around")
@@ -524,13 +530,27 @@ def get_interceptors(lines):
         alt.append(kw["en"][k])
         norm[kw["ru"][k].lower()] = kw["ru"][k]
         norm[kw["en"][k].lower()] = kw["ru"][k]
-    pat = re.compile(r'^&(' + '|'.join(alt) + r')\("([^"]+)"\)', re.IGNORECASE)
+    decl = '(?:(?:' + '|'.join([kw["ru"]["Proc"], kw["en"]["Proc"], kw["ru"]["Func"], kw["en"]["Func"]]) + r')\s+)'
+    pat = re.compile(r'^\s*&(' + '|'.join(alt) + r')\s*\(\s*"(?:' + decl + r')?([^"]+)"\s*\)', re.IGNORECASE)
+    com = re.compile(r'^\s*//\s*&(' + '|'.join(alt) + r')\s*\(\s*"(?:' + decl + r')?([^"]+)"\s*\)', re.IGNORECASE)
+    legacy_pat = re.compile(r'"\s*(Процедура|Функция|Procedure|Function)\s+', re.IGNORECASE)
     result = []
     for i in range(len(lines)):
-        m = pat.match(lines[i].strip())
-        if m:
-            raw = m.group(1)
-            result.append({"type": norm[raw.lower()], "raw": raw, "method": m.group(2), "line": i})
+        t = lines[i].lstrip("\ufeff").strip()
+        m = pat.match(t)
+        commented = False
+        if not m:
+            m = com.match(t)
+            if not m:
+                continue
+            commented = True
+        # Old dumps carry the keyword inside the literal: &вместо ("Процедура Метод"). Platform 8.5
+        # rejects that form at applicability check, so it is reported separately (legacy=True).
+        raw = m.group(1)
+        result.append({
+            "type": norm[raw.lower()], "raw": raw, "method": m.group(2), "line": i,
+            "commented": commented, "legacy": bool(legacy_pat.search(t)),
+        })
     return result
 
 

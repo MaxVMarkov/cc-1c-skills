@@ -222,6 +222,12 @@ def bsl_marker_kind(line):
 
 # Parse interceptor annotations present in a module. Type is normalized to the Russian spelling
 # so everything downstream stays single-language; raw keeps what the file actually says.
+# Accepted spellings (all seen in real dumps; matching is case-insensitive):
+#   &Вместо("Метод")              — current form
+#   &вместо ("Процедура Метод")   — old form with a space and the keyword inside the literal
+#   //&После("Метод")             — an annotation whose declaration is commented out
+# The BOM sits in the very first line of a dump file and is not whitespace, so it is stripped too.
+# Commented interceptors are reported with commented=True: they never fire at runtime.
 def get_interceptors(lines):
     kw = BSL_KW
     keys = ("Before", "After", "Control", "Around")
@@ -232,13 +238,27 @@ def get_interceptors(lines):
         alt.append(kw["en"][k])
         norm[kw["ru"][k].lower()] = kw["ru"][k]
         norm[kw["en"][k].lower()] = kw["ru"][k]
-    pat = re.compile(r'^&(' + '|'.join(alt) + r')\("([^"]+)"\)', re.IGNORECASE)
+    decl = '(?:(?:' + '|'.join([kw["ru"]["Proc"], kw["en"]["Proc"], kw["ru"]["Func"], kw["en"]["Func"]]) + r')\s+)'
+    pat = re.compile(r'^\s*&(' + '|'.join(alt) + r')\s*\(\s*"(?:' + decl + r')?([^"]+)"\s*\)', re.IGNORECASE)
+    com = re.compile(r'^\s*//\s*&(' + '|'.join(alt) + r')\s*\(\s*"(?:' + decl + r')?([^"]+)"\s*\)', re.IGNORECASE)
+    legacy_pat = re.compile(r'"\s*(Процедура|Функция|Procedure|Function)\s+', re.IGNORECASE)
     result = []
     for i in range(len(lines)):
-        m = pat.match(lines[i].strip())
-        if m:
-            raw = m.group(1)
-            result.append({"type": norm[raw.lower()], "raw": raw, "method": m.group(2), "line": i})
+        t = lines[i].lstrip("\ufeff").strip()
+        m = pat.match(t)
+        commented = False
+        if not m:
+            m = com.match(t)
+            if not m:
+                continue
+            commented = True
+        # Old dumps carry the keyword inside the literal: &вместо ("Процедура Метод"). Platform 8.5
+        # rejects that form at applicability check, so it is reported separately (legacy=True).
+        raw = m.group(1)
+        result.append({
+            "type": norm[raw.lower()], "raw": raw, "method": m.group(2), "line": i,
+            "commented": commented, "legacy": bool(legacy_pat.search(t)),
+        })
     return result
 
 
@@ -256,6 +276,8 @@ def get_file_interceptors(bsl_path):
         "Raw": ic["raw"],
         "Method": ic["method"],
         "Line": ic["line"] + 1,
+        "Commented": ic["commented"],
+        "Legacy": ic["legacy"],
         "File": bsl_path,
     } for ic in get_interceptors(lines)]
 
@@ -510,7 +532,7 @@ def mode_b(objects, extension_path, config_path):
         bsl_files = get_bsl_files(obj["Type"], obj["Name"], extension_path)
         for bsl in bsl_files:
             interceptor_list = get_file_interceptors(bsl)
-            mac_interceptors = [ic for ic in interceptor_list if ic["Type"] == "\u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435\u0418\u041a\u043e\u043d\u0442\u0440\u043e\u043b\u044c"]
+            mac_interceptors = [ic for ic in interceptor_list if ic["Type"] == "\u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435\u0418\u041a\u043e\u043d\u0442\u0440\u043e\u043b\u044c" and not ic["Commented"]]
 
             if len(mac_interceptors) == 0:
                 continue
@@ -564,6 +586,172 @@ def mode_b(objects, extension_path, config_path):
     print(f"=== Transfer check: {transferred} transferred, {not_transferred} not transferred, {needs_review} needs review ===")
 
 
+# ============================================================
+# MODE C: Signature check (&Вместо/&После vs original)
+# ============================================================
+# Every &Вместо/&После interceptor must repeat the original method's parameter list verbatim
+# (names, order, defaults, Знач) — the platform compares them when the extension is applied.
+# Applicability check does NOT catch missing defaults or an interceptor whose target no longer
+# exists, so this mode is the only automated guard. Proven on platform 8.5.1.1529 / УТ 11.5.27.47.
+
+
+def split_param_text(text):
+    out, cur, q, depth = [], "", False, 0
+    for ch in text:
+        if ch == '"':
+            q = not q
+        if not q:
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth = max(0, depth - 1)
+            elif ch == ',' and depth == 0:
+                out.append(cur)
+                cur = ""
+                continue
+        cur += ch
+    out.append(cur)
+    return [re.sub(r'\s+', ' ', p).strip() for p in out if re.sub(r'\s+', ' ', p).strip()]
+
+
+# Read a parameter list starting at the given '(' (multi-line, quote-aware).
+def read_param_list(lines, line_idx, open_idx):
+    buf, depth, q = [], 0, False
+    j, k = line_idx, open_idx
+    while j < len(lines) and (j - line_idx) < 40:
+        line = lines[j]
+        while k < len(line):
+            ch = line[k]
+            if ch == '"':
+                q = not q
+            if not q:
+                if ch == '(':
+                    if depth > 0:
+                        buf.append(ch)
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        return split_param_text("".join(buf))
+                    buf.append(ch)
+                else:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+            k += 1
+        buf.append(" ")
+        j += 1
+        k = 0
+    return None
+
+
+DECL_PAT = re.compile(r'^\s*(Процедура|Функция|Procedure|Function)\s+([A-Za-zА-Яа-яЁё0-9_]+)\s*\(', re.IGNORECASE)
+
+
+# Declaration that owns an annotation: the first Процедура/Функция within 7 lines after it.
+# The declared name does NOT have to repeat the annotation target — real extensions use arbitrary
+# suffixes (Расш1_, лл, ТН_…Дополненная, …Доработанная), so the name is reported, not enforced.
+def get_declared_signature(lines, ann_idx):
+    for j in range(ann_idx + 1, min(ann_idx + 8, len(lines))):
+        m = DECL_PAT.match(lines[j])
+        if m:
+            params = read_param_list(lines, j, lines[j].index("("))
+            return {"Params": params or [], "DeclName": m.group(2), "Line": j + 1}
+    return None
+
+
+# Signature of the original method by exact name (annotation targets the original, unprefixed name).
+def get_original_signature(text, method_name):
+    m = re.search(r'(?im)^\s*(Процедура|Функция|Procedure|Function)\s+' + re.escape(method_name) + r'(?![A-Za-zА-Яа-яЁё0-9_])\s*\(', text)
+    if not m:
+        return None
+    params = read_param_list(text.split("\n"), text.count("\n", 0, m.end() - 1), m.end() - 1 - (text.rfind("\n", 0, m.end() - 1) + 1))
+    return {"Params": params or [], "Line": text.count("\n", 0, m.end() - 1) + 1}
+
+
+def compare_params(a, b):
+    if a == b:
+        return "MATCH", ""
+    notes = []
+    if len(a) != len(b):
+        notes.append(f"count {len(a)} vs {len(b)}")
+    for i in range(min(len(a), len(b))):
+        if a[i] != b[i]:
+            notes.append(f"param {i + 1}: '{a[i]}' vs '{b[i]}'")
+    return "MISMATCH", "; ".join(notes)
+
+
+def run_signature_file(bsl, label, extension_path, config_path, counters):
+    lines = open(bsl, "r", encoding="utf-8-sig").read().splitlines(keepends=True)
+    ics = [ic for ic in get_interceptors(lines) if ic["type"] in ("Вместо", "После")]
+    if not ics:
+        return
+    rel_bsl = bsl.replace(extension_path, "").lstrip("\\/")
+
+    for ic in ics:
+        at = f'{label} \u2014 {rel_bsl}:{ic["line"] + 1} \u2014 &{ic["type"]}({ic["method"]})'
+        if ic["commented"]:
+            print(f"  [COMMENTED]  {at}")
+            counters["skipped"] += 1
+            continue
+        decl = get_declared_signature(lines, ic["line"])
+        if not decl:
+            print(f"  [DECL-NOT-FOUND] {at} \u2014 no declaration within 7 lines")
+            counters["decl_missing"] += 1
+            continue
+        config_bsl = bsl.replace(extension_path, config_path)
+        if not os.path.isfile(config_bsl):
+            print(f"  [MODULE-NOT-FOUND] {at} \u2014 no {config_bsl}")
+            counters["mod_missing"] += 1
+            continue
+        orig = get_original_signature(open(config_bsl, "r", encoding="utf-8-sig").read().replace("\r\n", "\n"), ic["method"])
+        if not orig:
+            print(f"  [ORIGINAL-NOT-FOUND] {at} \u2014 '{ic['method']}' not declared in the original module (dead interceptor)")
+            counters["orig_missing"] += 1
+            continue
+        verdict, note = compare_params(decl["Params"], orig["Params"])
+        name_note = ""
+        if not decl["DeclName"].endswith(ic["method"]):
+            name_note = f' ; decl-name: {decl["DeclName"]}'
+        if ic["legacy"]:
+            name_note += " ; legacy annotation form (platform 8.5 rejects it at apply)"
+            counters["legacy"] += 1
+        if verdict == "MATCH":
+            print(f'  [MATCH] {at} \u2014 ({", ".join(decl["Params"])}){name_note}')
+            counters["matched"] += 1
+        else:
+            print(f'  [MISMATCH] {at} \u2014 decl: ({", ".join(decl["Params"])}) | orig: ({", ".join(orig["Params"])}) \u2014 {note}{name_note}')
+            counters["mismatched"] += 1
+
+
+def mode_c(objects, extension_path, config_path):
+    counters = {"matched": 0, "mismatched": 0, "orig_missing": 0, "mod_missing": 0,
+                "decl_missing": 0, "skipped": 0, "legacy": 0}
+
+    for obj in objects:
+        info = get_object_info(obj["Type"], obj["Name"], extension_path)
+        if info is None or not info["Exists"] or not info["Borrowed"]:
+            continue
+        if obj["Type"] not in CHILD_TYPE_DIR_MAP:
+            continue
+        for bsl in get_bsl_files(obj["Type"], obj["Name"], extension_path):
+            run_signature_file(bsl, f'{obj["Type"]}.{obj["Name"]}', extension_path, config_path, counters)
+
+    # Root-level modules of the extension (SessionModule, ManagedApplicationModule, …) have no
+    # child object, so they are walked separately — the original path is identical under Ext.
+    root_ext = os.path.join(extension_path, "Ext")
+    if os.path.isdir(root_ext):
+        for dirpath, _, filenames in os.walk(root_ext):
+            for fn in filenames:
+                if fn.lower().endswith(".bsl"):
+                    run_signature_file(os.path.join(dirpath, fn), "(root module)", extension_path, config_path, counters)
+
+    print("")
+    print(f'=== Signature check: {counters["matched"]} matched, {counters["mismatched"]} mismatched, '
+          f'{counters["orig_missing"]} original missing, {counters["mod_missing"]} module missing, '
+          f'{counters["decl_missing"]} declaration missing, {counters["skipped"]} commented, {counters["legacy"]} legacy-form ===')
+
+
 # --- Main ---
 
 def main():
@@ -572,7 +760,7 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze and compare 1C configuration extension (CFE)", allow_abbrev=False)
     parser.add_argument("-ExtensionPath", required=True, help="Path to extension dump root")
     parser.add_argument("-ConfigPath", required=True, help="Path to base config dump root")
-    parser.add_argument("-Mode", choices=["A", "B"], default="A", help="A=overview, B=transfer check")
+    parser.add_argument("-Mode", choices=["A", "B", "C"], default="A", help="A=overview, B=transfer check, C=signature check")
     args = ci_parse_args(parser)
 
     extension_path = args.ExtensionPath
@@ -588,6 +776,11 @@ def main():
         extension_path = os.path.dirname(extension_path)
     if os.path.isfile(config_path):
         config_path = os.path.dirname(config_path)
+
+    # Canonical absolute form: module paths are later located by plain substring replace,
+    # and '/'-style input would silently fail to match backslash paths produced by os.path.join.
+    extension_path = os.path.abspath(extension_path).rstrip("\\/")
+    config_path = os.path.abspath(config_path).rstrip("\\/")
 
     ext_cfg = os.path.join(extension_path, "Configuration.xml")
     src_cfg = os.path.join(config_path, "Configuration.xml")
@@ -639,6 +832,8 @@ def main():
         mode_a(objects, extension_path)
     elif mode == "B":
         mode_b(objects, extension_path, config_path)
+    elif mode == "C":
+        mode_c(objects, extension_path, config_path)
 
 
 if __name__ == "__main__":

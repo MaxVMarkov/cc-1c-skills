@@ -1,4 +1,4 @@
-﻿# cfe-diff v1.8 — Analyze and compare 1C configuration extension (CFE)
+﻿# cfe-diff v1.9 — Analyze and compare 1C configuration extension (CFE)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -8,7 +8,7 @@ param(
 	[Parameter(Mandatory)]
 	[string]$ConfigPath,
 
-	[ValidateSet("A","B")]
+	[ValidateSet("A","B","C")]
 	[string]$Mode = "A"
 )
 
@@ -24,6 +24,10 @@ if (-not [System.IO.Path]::IsPathRooted($ConfigPath)) {
 }
 if (Test-Path $ExtensionPath -PathType Leaf) { $ExtensionPath = Split-Path $ExtensionPath -Parent }
 if (Test-Path $ConfigPath -PathType Leaf) { $ConfigPath = Split-Path $ConfigPath -Parent }
+# Canonical full backslash form: module paths are later located by plain substring Replace,
+# and '/'-style input would silently fail to match them.
+$ExtensionPath = [System.IO.Path]::GetFullPath($ExtensionPath).TrimEnd('\')
+$ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath).TrimEnd('\')
 
 $extCfg = Join-Path $ExtensionPath "Configuration.xml"
 $srcCfg = Join-Path $ConfigPath "Configuration.xml"
@@ -218,6 +222,12 @@ function Get-BslMarkerKind {
 
 # Parse interceptor annotations present in a module. Type is normalized to the Russian spelling
 # so everything downstream stays single-language; Raw keeps what the file actually says.
+# Accepted spellings (all seen in real dumps; -match is case-insensitive):
+#   &Вместо("Метод")              — current form
+#   &вместо ("Процедура Метод")   — old form with a space and the keyword inside the literal
+#   //&После("Метод")             — an annotation whose declaration is commented out
+# The BOM sits in the very first line of a dump file and is not whitespace, so it is trimmed too.
+# Commented interceptors are reported with Commented=$true: they never fire at runtime.
 function Get-Interceptors {
 	param($lines)
 	$kw = $script:bslKw
@@ -229,14 +239,20 @@ function Get-Interceptors {
 		$norm[$kw.ru[$k].ToLower()] = $kw.ru[$k]
 		$norm[$kw.en[$k].ToLower()] = $kw.ru[$k]
 	}
-	$re = '^&(' + ($alt -join '|') + ')\("([^"]+)"\)'
+	$decl = '(?:(?:' + (@($kw.ru.Proc, $kw.en.Proc, $kw.ru.Func, $kw.en.Func) -join '|') + ')\s+)'
+	$ann = '^\s*&(' + ($alt -join '|') + ')\s*\(\s*"(?:' + $decl + ')?([^"]+)"\s*\)'
+	$com = '^\s*//\s*&(' + ($alt -join '|') + ')\s*\(\s*"(?:' + $decl + ')?([^"]+)"\s*\)'
 	$result = @()
 	for ($i = 0; $i -lt $lines.Count; $i++) {
-		$t = $lines[$i].Trim()
-		if ($t -match $re) {
-			$raw = $Matches[1]
-			$result += @{ Type = $norm[$raw.ToLower()]; Raw = $raw; Method = $Matches[2]; Line = $i }
-		}
+		$t = $lines[$i].TrimStart([char]0xFEFF).Trim()
+		if ($t -match $ann) { $raw = $Matches[1]; $method = $Matches[2]; $commented = $false }
+		elseif ($t -match $com) { $raw = $Matches[1]; $method = $Matches[2]; $commented = $true }
+		else { continue }
+		# Old dumps carry the keyword inside the literal: &вместо ("Процедура Метод"). Platform 8.5
+		# rejects that form at applicability check, so it is reported separately (Legacy=$true).
+		# This match overwrites $Matches, hence the captures above are already in locals.
+		$legacy = ($t -match '"\s*(Процедура|Функция|Procedure|Function)\s+')
+		$result += @{ Type = $norm[$raw.ToLower()]; Raw = $raw; Method = $method; Line = $i; Commented = $commented; Legacy = $legacy }
 	}
 	return $result
 }
@@ -249,7 +265,7 @@ function Get-FileInterceptors {
 	$lines = [System.IO.File]::ReadAllLines($bslPath, [System.Text.Encoding]::UTF8)
 	$result = @()
 	foreach ($ic in (Get-Interceptors $lines)) {
-		$result += @{ Type = $ic.Type; Raw = $ic.Raw; Method = $ic.Method; Line = $ic.Line + 1; File = $bslPath }
+		$result += @{ Type = $ic.Type; Raw = $ic.Raw; Method = $ic.Method; Line = $ic.Line + 1; Commented = $ic.Commented; Legacy = $ic.Legacy; File = $bslPath }
 	}
 	return $result
 }
@@ -285,6 +301,95 @@ function Get-InsertionBlocks {
 		}
 	}
 	return $blocks
+}
+
+# --- Helper: split a parameter list at top-level commas ---
+function Split-ParamText {
+	param([string]$text)
+	$out = @(); $cur = ''; $q = $false; $depth = 0
+	foreach ($ch in $text.ToCharArray()) {
+		if ($ch -eq '"') { $q = -not $q }
+		if (-not $q) {
+			if ($ch -eq '(') { $depth++ }
+			elseif ($ch -eq ')') { $depth-- }
+			elseif ($ch -eq ',' -and $depth -eq 0) { $out += $cur; $cur = ''; continue }
+		}
+		$cur += $ch
+	}
+	$out += $cur
+	return @($out | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ })
+}
+
+# --- Helper: read a parameter list starting at the given '(' (multi-line, quote-aware) ---
+function Read-ParamList {
+	param([string[]]$lines, [int]$lineIdx, [int]$openIdx)
+	$sb = New-Object System.Text.StringBuilder
+	$depth = 0; $q = $false
+	$j = $lineIdx; $k = $openIdx
+	while ($j -lt $lines.Count -and ($j - $lineIdx) -lt 40) {
+		$line = $lines[$j]
+		while ($k -lt $line.Length) {
+			$ch = $line[$k]
+			if ($ch -eq '"') { $q = -not $q }
+			if (-not $q) {
+				if ($ch -eq '(') { if ($depth -gt 0) { [void]$sb.Append($ch) }; $depth++ }
+				elseif ($ch -eq ')') { $depth--; if ($depth -eq 0) { return (Split-ParamText $sb.ToString()) } else { [void]$sb.Append($ch) } }
+				else { [void]$sb.Append($ch) }
+			} else { [void]$sb.Append($ch) }
+			$k++
+		}
+		[void]$sb.Append(' ')
+		$j++; $k = 0
+	}
+	return $null
+}
+
+# Declaration that owns an annotation: the first Процедура/Функция within 7 lines after it.
+# The declared name does NOT have to repeat the annotation target — real extensions use arbitrary
+# suffixes (Расш1_, лл, ТН_…Дополненная, …Доработанная), so the name is reported, not enforced.
+function Get-DeclaredSignature {
+	param([string[]]$lines, [int]$annIdx)
+	for ($j = $annIdx + 1; $j -lt [Math]::Min($annIdx + 8, $lines.Count); $j++) {
+		$m = [regex]::Match($lines[$j], '^\s*(Процедура|Функция|Procedure|Function)\s+([A-Za-zА-Яа-яЁё0-9_]+)\s*\(', 'IgnoreCase')
+		if ($m.Success) {
+			$params = Read-ParamList $lines $j $lines[$j].IndexOf('(')
+			return @{ Params = $params; DeclName = $m.Groups[2].Value; Line = $j + 1 }
+		}
+	}
+	return $null
+}
+
+# Signature of the original method by exact name (annotation targets the original, unprefixed name).
+# Text is newline-normalized first: `^\s*` may swallow the breaks of neighbouring blank lines, so
+# offsets are taken from inside the match value, never from its total length.
+function Get-OriginalSignature {
+	param([string]$text, [string]$methodName)
+	$text = $text.Replace("`r`n", "`n")
+	$m = [regex]::Match($text, '(?im)^\s*(Процедура|Функция|Procedure|Function)\s+' + [regex]::Escape($methodName) + '(?![A-Za-zА-Яа-яЁё0-9_])\s*\(')
+	if (-not $m.Success) { return $null }
+	$openIdx = $m.Index + $m.Value.LastIndexOf('(')
+	$lineStart = $text.LastIndexOf("`n", $openIdx) + 1
+	$lineNo = ([regex]::Matches($text.Substring(0, $openIdx), "`n")).Count
+	$lines = $text -split "`n"
+	$params = Read-ParamList $lines $lineNo ($openIdx - $lineStart)
+	return @{ Params = $params; Line = $lineNo + 1 }
+}
+
+# Compare two parameter lists exactly (names, order, defaults, modifiers).
+function Compare-Params {
+	param($a, $b)
+	$a = @($a); $b = @($b)
+	if ($a.Count -eq $b.Count) {
+		$same = $true
+		for ($i = 0; $i -lt $a.Count; $i++) { if ($a[$i] -ne $b[$i]) { $same = $false; break } }
+		if ($same) { return @("MATCH", "") }
+	}
+	$notes = @()
+	if ($a.Count -ne $b.Count) { $notes += "count $($a.Count) vs $($b.Count)" }
+	for ($i = 0; $i -lt [Math]::Min($a.Count, $b.Count); $i++) {
+		if ($a[$i] -ne $b[$i]) { $notes += "param $($i+1): '$($a[$i])' vs '$($b[$i])'" }
+	}
+	return @("MISMATCH", ($notes -join '; '))
 }
 
 # --- Helper: analyze form for callType events and commands ---
@@ -496,7 +601,7 @@ if ($Mode -eq "B") {
 		$bslFiles = Get-BslFiles $obj.Type $obj.Name
 		foreach ($bsl in $bslFiles) {
 			$interceptors = Get-FileInterceptors $bsl
-			$macInterceptors = @($interceptors | Where-Object { $_.Type -eq "ИзменениеИКонтроль" })
+			$macInterceptors = @($interceptors | Where-Object { $_.Type -eq "ИзменениеИКонтроль" -and -not $_.Commented })
 
 			if ($macInterceptors.Count -eq 0) { continue }
 
@@ -555,4 +660,90 @@ if ($Mode -eq "B") {
 
 	Write-Host ""
 	Write-Host "=== Transfer check: $transferred transferred, $notTransferred not transferred, $needsReview needs review ==="
+}
+
+# ============================================================
+# MODE C: Signature check (&Вместо/&После vs original)
+# ============================================================
+# Every &Вместо/&После interceptor must repeat the original method's parameter list verbatim
+# (names, order, defaults, Знач) — the platform compares them when the extension is applied.
+# Applicability check does NOT catch missing defaults or an interceptor whose target no longer
+# exists, so this mode is the only automated guard. Proven on platform 8.5.1.1529 / УТ 11.5.27.47.
+function Get-SignatureInterceptors {
+	param([string[]]$lines)
+	return @(Get-Interceptors $lines | Where-Object { ($_.Type -eq "Вместо" -or $_.Type -eq "После") })
+}
+
+if ($Mode -eq "C") {
+	$script:cMatched = 0; $script:cMismatched = 0; $script:cOrigMissing = 0; $script:cModMissing = 0; $script:cDeclMissing = 0; $script:cSkipped = 0; $script:cLegacy = 0
+
+	# $label names the container (object or root module); the original sits at the same relative path.
+	function Test-SignaturesFile {
+		param([string]$bsl, [string]$label)
+		$lines = [System.IO.File]::ReadAllLines($bsl, [System.Text.Encoding]::UTF8)
+		$ics = Get-SignatureInterceptors $lines
+		if ($ics.Count -eq 0) { return }
+		$relBsl = $bsl.Replace($ExtensionPath, "").TrimStart("\", "/")
+
+		foreach ($ic in $ics) {
+			$at = "$label — $relBsl`:$($ic.Line + 1) — &$($ic.Type)($($ic.Method))"
+			if ($ic.Commented) {
+				Write-Host "  [COMMENTED]  $at"
+				$script:cSkipped++
+				continue
+			}
+			$decl = Get-DeclaredSignature $lines $ic.Line
+			if (-not $decl) {
+				Write-Host "  [DECL-NOT-FOUND] $at — no declaration within 7 lines"
+				$script:cDeclMissing++
+				continue
+			}
+			$configBsl = $bsl.Replace($ExtensionPath, $ConfigPath)
+			if (-not (Test-Path $configBsl)) {
+				Write-Host "  [MODULE-NOT-FOUND] $at — no $configBsl"
+				$script:cModMissing++
+				continue
+			}
+			$orig = Get-OriginalSignature ([System.IO.File]::ReadAllText($configBsl, [System.Text.Encoding]::UTF8)) $ic.Method
+			if (-not $orig) {
+				Write-Host "  [ORIGINAL-NOT-FOUND] $at — '$($ic.Method)' not declared in the original module (dead interceptor)"
+				$script:cOrigMissing++
+				continue
+			}
+			$verdict, $note = Compare-Params $decl.Params $orig.Params
+			$nameNote = ''
+			if (-not $decl.DeclName.EndsWith($ic.Method)) { $nameNote = " ; decl-name: $($decl.DeclName)" }
+			if ($ic.Legacy) { $nameNote += " ; legacy annotation form (platform 8.5 rejects it at apply)" ; $script:cLegacy++ }
+			if ($verdict -eq "MATCH") {
+				Write-Host "  [MATCH] $at — ($($decl.Params -join ', '))$nameNote"
+				$script:cMatched++
+			} else {
+				Write-Host "  [MISMATCH] $at — decl: ($($decl.Params -join ', ')) | orig: ($($orig.Params -join ', ')) — $note$nameNote"
+				$script:cMismatched++
+			}
+		}
+	}
+
+	foreach ($obj in $objects) {
+		$info = Get-ObjectInfo $obj.Type $obj.Name
+		if (-not $info -or -not $info.Exists) { continue }
+		if (-not $info.Borrowed) { continue }
+		if (-not $childTypeDirMap.ContainsKey($obj.Type)) { continue }
+
+		foreach ($bsl in (Get-BslFiles $obj.Type $obj.Name)) {
+			Test-SignaturesFile $bsl "$($obj.Type).$($obj.Name)"
+		}
+	}
+
+	# Root-level modules of the extension (SessionModule, ManagedApplicationModule, …) have no
+	# child object, so they are walked separately — the original path is identical under cf/Ext.
+	$rootExt = Join-Path $ExtensionPath "Ext"
+	if (Test-Path $rootExt) {
+		foreach ($bsl in (Get-ChildItem $rootExt -Filter "*.bsl" -Recurse -File -ErrorAction SilentlyContinue)) {
+			Test-SignaturesFile $bsl.FullName "(root module)"
+		}
+	}
+
+	Write-Host ""
+	Write-Host "=== Signature check: $script:cMatched matched, $script:cMismatched mismatched, $script:cOrigMissing original missing, $script:cModMissing module missing, $script:cDeclMissing declaration missing, $script:cSkipped commented, $script:cLegacy legacy-form ==="
 }
