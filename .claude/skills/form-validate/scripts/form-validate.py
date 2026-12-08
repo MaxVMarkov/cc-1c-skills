@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# form-validate v1.41 — Validate 1C managed form
+# form-validate v1.45 — Validate 1C managed form
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -1186,6 +1186,85 @@ def read_module_text(path):
         return None
 
 
+# Чужой файл → подсказка правильного валидатора. Общий эталон (семья foreign_validator_hint);
+# тело копируется во все *-validate без изменений. Возвращает None, если корень не распознан
+# или неоднозначен (Configuration без маркеров или с обоими наборами).
+def foreign_validator_hint(root, path=None):
+    """Возвращает подсказку валидатора для чужого корня или None."""
+    if root is None or not isinstance(root.tag, str):
+        return None
+    md_ns = "http://v8.1c.ru/8.3/MDClasses"
+    mx_ns = "http://v8.1c.ru/8.2/data/spreadsheet"
+    mx_doc_ns = "http://v8.1c.ru/spreadsheet/document"
+    type_hints = {
+        "externaldataprocessor": ("an external data processor", "epf-validate"),
+        "externalreport": ("an external report", "erf-validate"),
+        "subsystem": ("a subsystem", "subsystem-validate"),
+        "xdtopackage": ("an XDTO package", "xdto-validate"),
+    }
+    root_hints = {
+        "form": ("a managed form", "form-validate"),
+        "rights": ("a role", "role-validate"),
+        "commandinterface": ("a command interface", "interface-validate"),
+        "datacompositionschema": ("a data composition schema", "skd-validate"),
+    }
+    q = etree.QName(root.tag)
+    root_name = q.localname
+    root_ns = q.namespace or ""
+    family = None
+    skill = None
+    if root_name.lower() == "metadataobject" and root_ns == md_ns:
+        type_nodes = []
+        for c in root:
+            if isinstance(c.tag, str) and (etree.QName(c.tag).namespace or "") == md_ns:
+                type_nodes.append(c)
+        if len(type_nodes) != 1:
+            return None
+        tn = etree.QName(type_nodes[0].tag).localname.lower()
+        if tn == "configuration":
+            props = None
+            for c in type_nodes[0]:
+                if isinstance(c.tag, str) and etree.QName(c.tag).localname == "Properties" and (etree.QName(c.tag).namespace or "") == md_ns:
+                    props = c
+                    break
+            has_ext = False
+            has_base = False
+            if props is not None:
+                for p in props:
+                    if not isinstance(p.tag, str):
+                        continue
+                    ln = etree.QName(p.tag).localname
+                    if ln in ("ObjectBelonging", "ConfigurationExtensionPurpose"):
+                        has_ext = True
+                    if ln in ("CompatibilityMode", "DataLockControlMode", "ObjectAutonumerationMode"):
+                        has_base = True
+            if has_ext and not has_base:
+                family = "a configuration extension root"
+                skill = "cfe-validate"
+            elif has_base and not has_ext:
+                family = "a configuration root"
+                skill = "cf-validate"
+            else:
+                return None
+        elif tn in type_hints:
+            family, skill = type_hints[tn]
+        else:
+            family, skill = "a metadata object", "meta-validate"
+    elif (root_name == "document" and root_ns == mx_ns) or (root_name == "SpreadsheetDocument" and root_ns == mx_doc_ns):
+        family, skill = "a spreadsheet document", "mxl-validate"
+    elif root_name.lower() in root_hints:
+        family, skill = root_hints[root_name.lower()]
+    else:
+        return None
+    invoke = f'use /{skill} "{path}"' if path else f'use /{skill}'
+    return {
+        "family": family,
+        "skill": skill,
+        "error": f"1. Wrong validator: this is {family} — {invoke}",
+        "warning": f"1. Wrong validator: this is {family} — {invoke}; only the basic structure was checked here",
+    }
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -1193,6 +1272,8 @@ def main():
     parser.add_argument("-FormPath", "-Path", required=True)
     parser.add_argument("-Detailed", action="store_true")
     parser.add_argument("-MaxErrors", type=int, default=30)
+    parser.add_argument("-ContextFormPath")
+    parser.add_argument("-ModulePath")
     args = ci_parse_args(parser)
 
     form_path = args.FormPath
@@ -1224,6 +1305,15 @@ def main():
         print(f"File not found: {form_path}", file=sys.stderr)
         sys.exit(1)
 
+    context_path = os.path.abspath(args.ContextFormPath or form_path)
+    if not os.path.isfile(context_path):
+        print(f"Context form file not found: {context_path}", file=sys.stderr)
+        sys.exit(1)
+    if args.ModulePath and not os.path.isfile(args.ModulePath):
+        print(f"Module file not found: {args.ModulePath}", file=sys.stderr)
+        sys.exit(1)
+    form_module_path = args.ModulePath or os.path.join(os.path.dirname(context_path), 'Form', 'Module.bsl')
+
     # --- Load XML ---
     try:
         xml_parser = etree.XMLParser(remove_blank_text=True)
@@ -1242,7 +1332,7 @@ def main():
     # обработка/отчёт. Ближайший побеждает: автономная обработка остаётся автономной, даже если её
     # исходники лежат внутри дерева с Configuration.xml (типовая раскладка проекта: src/cf рядом с
     # src/epf). Иначе её собственные External*-типы считались бы ошибкой.
-    dump_anchor = find_dump_anchor(os.path.dirname(os.path.abspath(form_path)))
+    dump_anchor = find_dump_anchor(os.path.dirname(context_path))
     is_config_context = bool(dump_anchor) and os.path.basename(dump_anchor) == 'Configuration.xml'
 
     errors = 0
@@ -1270,8 +1360,8 @@ def main():
         output_lines.append(f"[WARN]  {msg}")
 
     # --- Form name from path ---
-    form_name = os.path.splitext(os.path.basename(form_path))[0]
-    parent_dir = os.path.dirname(form_path)
+    form_name = os.path.splitext(os.path.basename(context_path))[0]
+    parent_dir = os.path.dirname(context_path)
     if parent_dir:
         ext_dir = os.path.basename(parent_dir)
         if ext_dir == "Ext":
@@ -1281,6 +1371,15 @@ def main():
 
     output_lines.append(f"=== Validation: Form.{form_name} ===")
     output_lines.append("")
+
+    foreign_hint = foreign_validator_hint(root, form_path)
+    if foreign_hint is not None and foreign_hint["skill"] != "form-validate":
+        report_error(foreign_hint["error"])
+        checks = ok_count + errors + warnings
+        output_lines.append("")
+        output_lines.append(f"=== Result: {errors} errors, {warnings} warnings ({checks} checks) ===")
+        print("\n".join(output_lines))
+        sys.exit(1)
 
     # Early BaseForm detection
     has_base_form = root.find(f"{{{F_NS}}}BaseForm") is not None
@@ -1999,7 +2098,7 @@ def main():
     # лишь неоднородность выгрузки (типично после мержа веток, выгруженных разными платформами).
     if not stopped:
         form_ver = root.get('version', '')
-        owner_path = ext_body_owner(os.path.abspath(form_path))
+        owner_path = ext_body_owner(context_path)
         owner_ver = root_version(owner_path) if owner_path else None
         dump_ver = root_version(dump_anchor) if dump_anchor else None
 
@@ -2346,9 +2445,8 @@ def main():
     # Читается только модуль формы: общие модули, которые подключают процедуры формы по имени, не смотрим —
     # поэтому процедура без привязки только предупреждение.
     if not stopped:
-        module_path = os.path.join(os.path.dirname(os.path.abspath(form_path)), 'Form', 'Module.bsl')
-        module_text = read_module_text(module_path) if os.path.isfile(module_path) else None
-        if not os.path.isfile(module_path):
+        module_text = read_module_text(form_module_path) if os.path.isfile(form_module_path) else None
+        if not os.path.isfile(form_module_path):
             report_ok("22. Form module handlers: no module \u2014 skipped")
         elif module_text is None:
             report_warn("22. Form module is not UTF-8 \u2014 handlers are not checked")
@@ -2458,11 +2556,10 @@ def main():
     # с указанным именем уже определена». Загрузка XML и обновление конфигурации этого не показывают — ошибка
     # всплывает при первом обращении к форме. Локальная Перем в процедуре реквизит перекрывает, это допустимо.
     if not stopped:
-        module_path = os.path.join(os.path.dirname(os.path.abspath(form_path)), 'Form', 'Module.bsl')
-        if not os.path.isfile(module_path):
+        if not os.path.isfile(form_module_path):
             report_ok("24. Module variables: no module — skipped")
         else:
-            module_text = read_module_text(module_path)
+            module_text = read_module_text(form_module_path)
             if module_text is None:
                 report_warn("24. Form module is not UTF-8 — module variables are not checked")
             else:

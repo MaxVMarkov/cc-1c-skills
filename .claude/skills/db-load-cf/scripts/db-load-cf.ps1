@@ -1,4 +1,4 @@
-﻿# db-load-cf v1.27 — Load 1C configuration from CF file
+﻿# db-load-cf v1.29 — Load 1C configuration from CF file
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # NB: *nix-раскладку платформы (/opt/1cv8/<ver>/1cv8, без .exe) знает только .py-порт — PS на *nix не исполняется.
 <#
@@ -122,12 +122,6 @@ trap { Write-Host "Error: $($_.Exception.Message) ($($_.InvocationInfo.ScriptNam
 $OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-function Protect-Secrets {
-    # Redact literal secret values from a display string (String.Replace is literal, not regex).
-    param([string]$Text, [string[]]$Secrets)
-    foreach ($s in $Secrets) { if ($s) { $Text = $Text.Replace($s, '***') } }
-    return $Text
-}
 
 function Get-ExitAnnotation {
     # Annotate an abnormal process exit code so a crash isn't reported as a bare number.
@@ -177,10 +171,10 @@ $script:IbcmdOwnedKeys = @(
     '--user', '--password', '--dbms', '--db-server', '--db-name',
     '--db-user', '--db-pwd'
 )
-$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP')
+$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP', '/N', '/ConfigurationRepositoryN', '/ConfigurationRepositoryP')
 # `--db-user` маскируется по ключу, а не заменой литерала: короткое имя вроде «sa»
 # вырезало бы половину печатаемой строки (проверено: config save превращался в config ***ve).
-$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--db-user')
+$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--db-user', '--user')
 
 function Test-ArgKeyMatch {
     # A token matches a key when it equals the key, or starts with it and the next
@@ -222,6 +216,15 @@ function ConvertTo-QuotedIfNeeded {
         return '"' + $Token + '"'
     }
     return $Token
+}
+
+function ConvertTo-QuotedText {
+    # Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    # command line. 1C reads a doubled quote inside the value as one; a lone quote ends the
+    # value, and the rest is dropped silently (замер 2026-11-14: «-comment» хранилища
+    # сохраняется до кавычки, exit 0). «\"» 1C не понимает.
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '""') + '"'
 }
 
 function Assert-ExtraArgs {
@@ -503,6 +506,94 @@ function Find-ProjectV8Path {
         $dir = $parent
     }
     return $null
+}
+
+function Test-SecureCommandLine {
+    # Опция проекта: передавать командную строку 1cv8 через /@-файл, чтобы пароль не попадал
+    # в argv. Порядок: databases[].secureCommandLine, затем корень, затем false. Только
+    # JSON-bool: строка "false" и числа отвергаются — иначе bool("false") в py дал бы true.
+    $pf = Find-V8Project (Get-Location).ProviderPath
+    if (-not $pf) { return $false }
+    try { $proj = Get-Content $pf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {
+        Write-Host "Error: cannot parse ${pf}: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+    $db = Find-ProjectDatabase
+    if ($db -and $db.PSObject.Properties.Name -contains 'secureCommandLine') {
+        $v = $db.secureCommandLine
+        if ($v -is [bool]) { return $v }
+        Write-Host "Error: secureCommandLine in databases[] must be a JSON boolean (true/false), got: $v" -ForegroundColor Red
+        exit 1
+    }
+    if ($proj.PSObject.Properties.Name -contains 'secureCommandLine') {
+        $v = $proj.secureCommandLine
+        if ($v -is [bool]) { return $v }
+        Write-Host "Error: secureCommandLine in ${pf} must be a JSON boolean (true/false), got: $v" -ForegroundColor Red
+        exit 1
+    }
+    return $false
+}
+
+function Build-PlatformLaunch {
+    # План запуска: что печатать, что запускать, какой файл убирать. Secure (только 1cv8):
+    # вся команда — одной строкой в /@-файл в приватном каталоге temp; иначе аргументы
+    # запускаются как есть. «Running:» в обоих случаях — маскированная проекция.
+    param(
+        [string]$PlatformPath,
+        [string[]]$Arguments,
+        [string]$Engine,
+        [bool]$Secure
+    )
+    $projection = (Format-ArgsForDisplay $Arguments $Engine) -join ' '
+    if (-not $Secure) {
+        return [pscustomobject]@{ Arguments = $Arguments; Display = $projection; CommandFile = $null; Projection = $null }
+    }
+    if ($Engine -ne '1cv8') {
+        Write-Host "Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)" -ForegroundColor Red
+        exit 1
+    }
+    $line = $Arguments -join ' '
+    if (-not $line) {
+        Write-Host "Error: empty platform command" -ForegroundColor Red
+        exit 1
+    }
+    if ($line.IndexOf([char]13) -ge 0 -or $line.IndexOf([char]10) -ge 0 -or $line.IndexOf([char]0) -ge 0) {
+        Write-Host "Error: the platform command contains a line break or NUL; a /@ file is one line. Disable secureCommandLine for this base." -ForegroundColor Red
+        exit 1
+    }
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("1c-secure-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+        Set-Acl -Path $dir -AclObject $acl
+        $enc = [System.Text.Encoding]::GetEncoding(
+            [System.Text.Encoding]::Default.CodePage,
+            [System.Text.EncoderFallback]::ExceptionFallback,
+            [System.Text.DecoderFallback]::ExceptionFallback)
+        $file = Join-Path $dir 'command.txt'
+        [System.IO.File]::WriteAllText($file, $line, $enc)
+        if ([System.IO.File]::ReadAllText($file, $enc) -ne $line) {
+            throw "read-back differs from the command built"
+        }
+    } catch {
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+        Write-Host "Error: cannot prepare the /@ file: $($_.Exception.Message). It is written in the system ANSI codepage on Windows, so a password, path or comment outside it cannot be used. Disable secureCommandLine for this base or change the value." -ForegroundColor Red
+        exit 1
+    }
+    $token = '/@"' + $file + '"'
+    return [pscustomobject]@{ Arguments = @($token); Display = $token; CommandFile = $file; Projection = $projection }
+}
+
+function Remove-PlatformLaunch {
+    # Уборка /@-файла сразу после выхода платформы (синхронные навыки).
+    param($Plan)
+    if (-not $Plan -or -not $Plan.CommandFile) { return }
+    try { Remove-Item -Recurse -Force (Split-Path $Plan.CommandFile -Parent) -ErrorAction SilentlyContinue } catch {}
 }
 
 if (-not $V8Path) {
@@ -811,7 +902,8 @@ function Write-PlatformOutput {
 #
 # Проверку умеет только 1cv8; если навык работал через ibcmd, берём соседний исполняемый файл.
 function Invoke-ApplyCheck {
-    param([string]$Exe, [string[]]$ConnArgs, [string]$Extension, [string[]]$ExtraArgs)
+    param([string]$Exe, [string[]]$ConnArgs, [string]$Extension, [string[]]$ExtraArgs,
+          [bool]$Secure = $false)
     $exeDir = Split-Path $Exe -Parent
     $exeLeaf = Split-Path $Exe -Leaf
     $v8 = if ($exeLeaf -match '^ibcmd') { Join-Path $exeDir ("1cv8" + [System.IO.Path]::GetExtension($Exe)) } else { $Exe }
@@ -824,7 +916,12 @@ function Invoke-ApplyCheck {
         $outFile = Join-Path $dir "check_log.txt"
         $a += "/Out", "`"$outFile`"", "/DisableStartupDialogs"
         $a += @($ExtraArgs | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
-        $res = Invoke-PlatformProcess $v8 $a -PreQuoted
+        $plan = Build-PlatformLaunch -PlatformPath $v8 -Arguments $a -Engine '1cv8' -Secure $Secure
+        try {
+            $res = Invoke-PlatformProcess $v8 $plan.Arguments -PreQuoted
+        } finally {
+            Remove-PlatformLaunch $plan
+        }
         $lines = @()
         if (Test-Path $outFile) {
             $raw = Get-Content $outFile -Raw -ErrorAction SilentlyContinue
@@ -839,8 +936,9 @@ function Invoke-ApplyCheck {
 # Проверить и напечатать. $true, если платформа расширение не применит — вызывающий решает,
 # поднимать ли код возврата (строгий режим).
 function Invoke-ApplyCheckReport {
-    param([string]$Exe, [string[]]$ConnArgs, [string]$Extension, [string[]]$ExtraArgs)
-    $ac = Invoke-ApplyCheck $Exe $ConnArgs $Extension $ExtraArgs
+    param([string]$Exe, [string[]]$ConnArgs, [string]$Extension, [string[]]$ExtraArgs,
+          [bool]$Secure = $false)
+    $ac = Invoke-ApplyCheck $Exe $ConnArgs $Extension $ExtraArgs -Secure $Secure
     if ($ac.Skipped) {
         Write-Host "[note] applicability check skipped: $($ac.Reason)" -ForegroundColor Yellow
         return $false
@@ -898,6 +996,13 @@ if ($engine -eq "ibcmd" -and -not $script:ibConn) {
     exit 1
 }
 
+# --- Secure command line (opt-in, 1cv8 only) ---
+$secure = Test-SecureCommandLine
+if ($secure -and $engine -ne '1cv8') {
+    Write-Host "Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)" -ForegroundColor Red
+    exit 1
+}
+
 # --- Validate input file ---
 if (-not (Test-Path $InputFile)) {
     Write-Host "Error: input file not found: $InputFile" -ForegroundColor Red
@@ -925,7 +1030,7 @@ try {
         if ($Password) { $arguments += "--password=$Password" }
         $arguments += "--data=$tempDir"
         $arguments += $extraArgs
-        Write-Host "Running: ibcmd $(Protect-Secrets ((Format-ArgsForDisplay $arguments $engine) -join ' ') @($Password, $UserName, $script:dbSettings.Password))"
+        Write-Host "Running: ibcmd $((Format-ArgsForDisplay $arguments $engine) -join ' ')"
         $ibTimeout = if ($UserName) { 0 } else { $script:IbcmdNoUserTimeoutSec }
         if ($ibTimeout) { Write-Host $script:IbcmdNoUserHint -ForegroundColor Yellow }
 
@@ -945,9 +1050,9 @@ try {
             } else {
                 @("/F", "`"$InfoBasePath`"")
             }
-            if ($UserName) { $acConn += "/N`"$UserName`"" }
-            if ($Password) { $acConn += "/P`"$Password`"" }
-            if ((Invoke-ApplyCheckReport $V8Path $acConn $Extension @()) -and $StrictLog) { $exitCode = 1 }
+            if ($UserName) { $acConn += ("/N" + (ConvertTo-QuotedText $UserName)) }
+            if ($Password) { $acConn += ("/P" + (ConvertTo-QuotedText $Password)) }
+            if ((Invoke-ApplyCheckReport $V8Path $acConn $Extension @() -Secure $secure) -and $StrictLog) { $exitCode = 1 }
         }
         Write-PlatformOutput $output
         exit $exitCode
@@ -964,8 +1069,8 @@ try {
         $connArgs += "/F", "`"$InfoBasePath`""
     }
 
-    if ($UserName) { $connArgs += "/N`"$UserName`"" }
-    if ($Password) { $connArgs += "/P`"$Password`"" }
+    if ($UserName) { $connArgs += ("/N" + (ConvertTo-QuotedText $UserName)) }
+    if ($Password) { $connArgs += ("/P" + (ConvertTo-QuotedText $Password)) }
 
     $arguments = @("DESIGNER") + $connArgs
 
@@ -985,9 +1090,15 @@ try {
     $arguments += @($extraArgs | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
 
     # --- Execute ---
-    Write-Host "Running: 1cv8.exe $(Protect-Secrets ((Format-ArgsForDisplay $arguments $engine) -join ' ') @($Password, $UserName))"
-    $__v8 = Invoke-PlatformProcess $V8Path $arguments -PreQuoted
-    $exitCode = $__v8.ExitCode
+    $plan = Build-PlatformLaunch -PlatformPath $V8Path -Arguments $arguments -Engine $engine -Secure $secure
+    Write-Host "Running: 1cv8.exe $($plan.Display)"
+    if ($plan.CommandFile) { Write-Host "Command: $($plan.Projection)" }
+    try {
+        $__v8 = Invoke-PlatformProcess $V8Path $plan.Arguments -PreQuoted
+        $exitCode = $__v8.ExitCode
+    } finally {
+        Remove-PlatformLaunch $plan
+    }
 
     # --- Result ---
     if ($exitCode -eq 0) {
@@ -1008,7 +1119,7 @@ try {
 
     # Расширение могло загрузиться «успешно» и остаться неприменимым — спрашиваем платформу.
     if ($exitCode -eq 0 -and ($Extension -or $AllExtensions) -and (Get-ApplyCheckEnabled -Disabled:$NoApplyCheck)) {
-        if ((Invoke-ApplyCheckReport $V8Path $connArgs $Extension $extraArgs) -and $StrictLog) { $exitCode = 1 }
+        if ((Invoke-ApplyCheckReport $V8Path $connArgs $Extension $extraArgs -Secure $secure) -and $StrictLog) { $exitCode = 1 }
     }
 
     exit $exitCode

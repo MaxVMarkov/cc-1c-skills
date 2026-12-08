@@ -1,4 +1,4 @@
-﻿# db-cfe-admin v1.10 — Configuration extensions in a 1C infobase: list, check, properties, delete
+﻿# db-cfe-admin v1.12 — Configuration extensions in a 1C infobase: list, check, properties, delete
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # NB: *nix-раскладку платформы (/opt/1cv8/<ver>/1cv8, без .exe) знает только .py-порт — PS на *nix не исполняется.
 <#
@@ -217,17 +217,11 @@ function Get-RepositoryArgs {
     $a = @()
     if (-not $Repo -or -not $Repo.Path) { return $a }
     $a += "/ConfigurationRepositoryF`"$($Repo.Path)`""
-    if ($Repo.User) { $a += "/ConfigurationRepositoryN`"$($Repo.User)`"" }
-    if ($Repo.Password) { $a += "/ConfigurationRepositoryP`"$($Repo.Password)`"" }
+    if ($Repo.User) { $a += ("/ConfigurationRepositoryN" + (ConvertTo-QuotedText $Repo.User)) }
+    if ($Repo.Password) { $a += ("/ConfigurationRepositoryP" + (ConvertTo-QuotedText $Repo.Password)) }
     return $a
 }
 
-function Protect-Secrets {
-    # Redact literal secret values from a display string (String.Replace is literal, not regex).
-    param([string]$Text, [string[]]$Secrets)
-    foreach ($s in $Secrets) { if ($s) { $Text = $Text.Replace($s, '***') } }
-    return $Text
-}
 
 # --- Реквизиты СУБД серверной базы (для ibcmd) ---
 $script:DbmsKinds = [ordered]@{
@@ -319,10 +313,10 @@ $script:IbcmdOwnedKeys = @(
     '--user', '--password', '--dbms', '--db-server', '--db-name',
     '--db-user', '--db-pwd'
 )
-$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP', '/ConfigurationRepositoryP')
+$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP', '/N', '/ConfigurationRepositoryN', '/ConfigurationRepositoryP')
 # `--db-user` маскируется по ключу, а не заменой литерала: короткое имя вроде «sa»
 # вырезало бы половину печатаемой строки (проверено: config save превращался в config ***ve).
-$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--db-user')
+$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--db-user', '--user')
 
 function Test-ArgKeyMatch {
     # A token matches a key when it equals the key, or starts with it and the next
@@ -364,6 +358,15 @@ function ConvertTo-QuotedIfNeeded {
         return '"' + $Token + '"'
     }
     return $Token
+}
+
+function ConvertTo-QuotedText {
+    # Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    # command line. 1C reads a doubled quote inside the value as one; a lone quote ends the
+    # value, and the rest is dropped silently (замер 2026-11-14: «-comment» хранилища
+    # сохраняется до кавычки, exit 0). «\"» 1C не понимает.
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '""') + '"'
 }
 
 function Assert-ExtraArgs {
@@ -538,6 +541,94 @@ function Find-ProjectV8Path {
         $dir = $parent
     }
     return $null
+}
+
+function Test-SecureCommandLine {
+    # Опция проекта: передавать командную строку 1cv8 через /@-файл, чтобы пароль не попадал
+    # в argv. Порядок: databases[].secureCommandLine, затем корень, затем false. Только
+    # JSON-bool: строка "false" и числа отвергаются — иначе bool("false") в py дал бы true.
+    $pf = Find-V8Project (Get-Location).ProviderPath
+    if (-not $pf) { return $false }
+    try { $proj = Get-Content $pf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {
+        Write-Host "Error: cannot parse ${pf}: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+    $db = Find-ProjectDatabase
+    if ($db -and $db.PSObject.Properties.Name -contains 'secureCommandLine') {
+        $v = $db.secureCommandLine
+        if ($v -is [bool]) { return $v }
+        Write-Host "Error: secureCommandLine in databases[] must be a JSON boolean (true/false), got: $v" -ForegroundColor Red
+        exit 1
+    }
+    if ($proj.PSObject.Properties.Name -contains 'secureCommandLine') {
+        $v = $proj.secureCommandLine
+        if ($v -is [bool]) { return $v }
+        Write-Host "Error: secureCommandLine in ${pf} must be a JSON boolean (true/false), got: $v" -ForegroundColor Red
+        exit 1
+    }
+    return $false
+}
+
+function Build-PlatformLaunch {
+    # План запуска: что печатать, что запускать, какой файл убирать. Secure (только 1cv8):
+    # вся команда — одной строкой в /@-файл в приватном каталоге temp; иначе аргументы
+    # запускаются как есть. «Running:» в обоих случаях — маскированная проекция.
+    param(
+        [string]$PlatformPath,
+        [string[]]$Arguments,
+        [string]$Engine,
+        [bool]$Secure
+    )
+    $projection = (Format-ArgsForDisplay $Arguments $Engine) -join ' '
+    if (-not $Secure) {
+        return [pscustomobject]@{ Arguments = $Arguments; Display = $projection; CommandFile = $null; Projection = $null }
+    }
+    if ($Engine -ne '1cv8') {
+        Write-Host "Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)" -ForegroundColor Red
+        exit 1
+    }
+    $line = $Arguments -join ' '
+    if (-not $line) {
+        Write-Host "Error: empty platform command" -ForegroundColor Red
+        exit 1
+    }
+    if ($line.IndexOf([char]13) -ge 0 -or $line.IndexOf([char]10) -ge 0 -or $line.IndexOf([char]0) -ge 0) {
+        Write-Host "Error: the platform command contains a line break or NUL; a /@ file is one line. Disable secureCommandLine for this base." -ForegroundColor Red
+        exit 1
+    }
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("1c-secure-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().User,
+            'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+        Set-Acl -Path $dir -AclObject $acl
+        $enc = [System.Text.Encoding]::GetEncoding(
+            [System.Text.Encoding]::Default.CodePage,
+            [System.Text.EncoderFallback]::ExceptionFallback,
+            [System.Text.DecoderFallback]::ExceptionFallback)
+        $file = Join-Path $dir 'command.txt'
+        [System.IO.File]::WriteAllText($file, $line, $enc)
+        if ([System.IO.File]::ReadAllText($file, $enc) -ne $line) {
+            throw "read-back differs from the command built"
+        }
+    } catch {
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+        Write-Host "Error: cannot prepare the /@ file: $($_.Exception.Message). It is written in the system ANSI codepage on Windows, so a password, path or comment outside it cannot be used. Disable secureCommandLine for this base or change the value." -ForegroundColor Red
+        exit 1
+    }
+    $token = '/@"' + $file + '"'
+    return [pscustomobject]@{ Arguments = @($token); Display = $token; CommandFile = $file; Projection = $projection }
+}
+
+function Remove-PlatformLaunch {
+    # Уборка /@-файла сразу после выхода платформы (синхронные навыки).
+    param($Plan)
+    if (-not $Plan -or -not $Plan.CommandFile) { return }
+    try { Remove-Item -Recurse -Force (Split-Path $Plan.CommandFile -Parent) -ErrorAction SilentlyContinue } catch {}
 }
 
 if (-not $V8Path) {
@@ -872,6 +963,9 @@ if ($PSBoundParameters.ContainsKey('Name') -and [string]::IsNullOrWhiteSpace($Na
 $hasName = -not [string]::IsNullOrWhiteSpace($Name)
 if ($hasName) { $Name = $Name.Trim() }
 
+# --- Secure command line (opt-in, 1cv8 only) ---
+$secure = Test-SecureCommandLine
+
 if ($All -and $cmd -ne 'delete') {
     Write-Host "Error: -All applies to delete only (list and check address all extensions when -Name is omitted)" -ForegroundColor Red
     exit 1
@@ -1001,8 +1095,8 @@ function Invoke-Designer {
         } else {
             $arguments += "/F", "`"$InfoBasePath`""
         }
-        if ($UserName) { $arguments += "/N`"$UserName`"" }
-        if ($Password) { $arguments += "/P`"$Password`"" }
+        if ($UserName) { $arguments += ("/N" + (ConvertTo-QuotedText $UserName)) }
+        if ($Password) { $arguments += ("/P" + (ConvertTo-QuotedText $Password)) }
         # База под хранилищем не примет НИ ОДНОЙ операции конфигуратора без этих реквизитов.
         $arguments += Get-RepositoryArgs $script:repoSettings
         $arguments += $OpArgs
@@ -1010,8 +1104,14 @@ function Invoke-Designer {
         $arguments += "/Out", "`"$outFile`""
         $arguments += "/DisableStartupDialogs"
         $arguments += @($v8Extra | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
-        Write-Host "Running: 1cv8.exe $(Protect-Secrets ((Format-ArgsForDisplay $arguments '1cv8') -join ' ') @($Password, $UserName, $script:repoSettings.Password))"
-        $res = Invoke-PlatformProcess $v8Exe $arguments -PreQuoted
+        $plan = Build-PlatformLaunch -PlatformPath $v8Exe -Arguments $arguments -Engine '1cv8' -Secure $secure
+        Write-Host "Running: 1cv8.exe $($plan.Display)"
+        if ($plan.CommandFile) { Write-Host "Command: $($plan.Projection)" }
+        try {
+            $res = Invoke-PlatformProcess $v8Exe $plan.Arguments -PreQuoted
+        } finally {
+            Remove-PlatformLaunch $plan
+        }
         $log = ''
         if (Test-Path $outFile) {
             $raw = Get-Content $outFile -Raw -ErrorAction SilentlyContinue
@@ -1036,6 +1136,10 @@ $script:IbcmdAborted = "[ibcmd] Aborted after $script:IbcmdNoUserTimeoutSec s wi
 
 function Invoke-Ibcmd {
     param([string[]]$OpArgs)
+    if ($secure) {
+        Write-Host "Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)" -ForegroundColor Red
+        exit 1
+    }
     $conn = Get-IbcmdConnectionArgs $script:dbSettings
     if (-not $conn) {
         Write-Host "Error: cannot connect to the server base with ibcmd - pass DBMS parameters (-Dbms, -DbServer, -DbName, -DbUser, -DbPassword) or put them into the dbms block of the base record" -ForegroundColor Red
@@ -1046,7 +1150,7 @@ function Invoke-Ibcmd {
     if ($UserName) { $arguments += "--user=$UserName" }
     if ($Password) { $arguments += "--password=$Password" }
     $arguments += $ibExtra
-    Write-Host "Running: ibcmd $(Protect-Secrets ((Format-ArgsForDisplay $arguments 'ibcmd') -join ' ') @($Password, $UserName, $script:dbSettings.Password))"
+    Write-Host "Running: ibcmd $((Format-ArgsForDisplay $arguments 'ibcmd') -join ' ')"
     # Повторяющееся приглашение входа — не вывод, а шум: печатать его целиком смысла нет.
     $timeout = if ($UserName) { 0 } else { $script:IbcmdNoUserTimeoutSec }
     if ($timeout) { Write-Host $script:IbcmdNoUserHint -ForegroundColor Yellow }

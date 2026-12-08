@@ -201,7 +201,7 @@ export default async function({
 
   // Ключа OpenAI в стенде нет: fetch подменяется, проверяется тело запроса, а mp3-ответ —
   // секунда тишины, чтобы addNarration довел склейку до конца.
-  await step('openai instructions: addNarration передает instructions в тело запроса OpenAI', async () => {
+  await step('openai instructions, speed: addNarration передает instructions и скорость в тело запроса OpenAI; подгонка под паузу', async () => {
     const { execFileSync } = await import('child_process');
     const mp3 = execFileSync(resolveFfmpeg(), ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono',
       '-t', '1', '-c:a', 'libmp3lame', '-f', 'mp3', '-']);
@@ -221,8 +221,110 @@ export default async function({
       assert.equal(bodies[0].model, 'gpt-4o-mini-tts', 'model в теле запроса');
       await narrate({});
       assert.ok(!('instructions' in bodies[1]), 'без opts.instructions поля в запросе нет');
+      assert.ok(!('speed' in bodies[1]), 'без opts.speed поля скорости в запросе нет');
+
+      // скорость речи: в теле запроса; у подписи своя скорость поверх общей; вне диапазона — ошибка до синтеза
+      await narrate({ speed: 1.25, model: 'tts-1' });
+      assert.equal(bodies[2].speed, 1.25, 'speed в теле запроса');
+      const own = await addNarration(videoPath, {
+        provider: 'openai', apiKey: 'test', cache: false, speed: 1.1,
+        captions: [{ text: 'a', speech: 'Проверка', time: 0, speed: 1.25 }], outputPath: path.join(dir, 'openai-narrated.mp4'),
+      });
+      assert.equal(bodies[3].speed, 1.25, 'скорость подписи поверх общей');
+      assert.ok((own.warnings || []).some((w) => /captions were recorded at speed 1\.25 — speed 1\.1 is not used/.test(w)), `и это сказано: ${own.warnings}`);
+      const n = bodies.length;
+      const fails = async (run, re, msg) => {
+        let bad = null;
+        try { await run(); } catch (e) { bad = e; }
+        assert.ok(re.test(bad?.message), `${msg}: ${bad?.message}`);
+      };
+      await fails(() => narrate({ speed: 9, model: 'tts-1' }), /TTS speed 9: openai takes a number 0\.25–4/, 'скорость вне диапазона');
+      await fails(() => narrate({ speed: 1.25 }), /openai gpt-4o-mini-tts does not take speed \(tts-1 \/ tts-1-hd do\)/, 'модель без скорости');
+      await fails(() => addNarration(videoPath, {
+        provider: 'elevenlabs', apiKey: 'test', cache: false,
+        captions: [{ text: 'a', speech: 'Проверка', time: 0, speed: 1.5 }], outputPath: path.join(dir, 'openai-narrated.mp4'),
+      }), /caption 1 was recorded at speed 1\.5: TTS speed 1\.5: elevenlabs takes a number 0\.7–1\.2/, 'записанная скорость вне диапазона другого сервиса');
+      assert.equal(bodies.length, n, 'при неверной скорости запросов к сервису нет');
+
+      // подгонка под паузу: фраза ~1 с, до следующей подписи 0.9 с
+      const tight = (extra) => addNarration(videoPath, {
+        provider: 'openai', apiKey: 'test', cache: false, ...extra,
+        captions: [{ text: 'a', speech: 'Раз', time: 0 }, { text: 'b', speech: 'Два', time: 900 }], outputPath: path.join(dir, 'openai-narrated.mp4'),
+      });
+      const t1 = await tight({});
+      log(`подгонка при 1: ${JSON.stringify(t1.warnings)}`);
+      assert.ok((t1.warnings || []).some((w) => /^1 phrase sped up to fit the gap before the next caption \(caption ×tempo\): 1 ×1\.\d\d — give them more time in the script$/.test(w)), 'при скорости 1 фраза ужата, и это сказано');
+      const t15 = await tight({ speed: 1.5 });
+      log(`подгонка при 1.5: ${JSON.stringify(t15.warnings)}`);
+      assert.ok(!(t15.warnings || []).some((w) => /sped up/.test(w)), 'при скорости 1.5 не ужимается ещё');
+      assert.ok((t15.warnings || []).some((w) => /Caption 1\/2: TTS .* > gap 0\.9s/.test(w)), 'а сказано, что паузы мало');
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  await step('громкость фраз: тихая фраза поднимается к уровню речи, фраза у уровня (Edge) не трогается', async () => {
+    const { execFileSync } = await import('child_process');
+    const { phraseGain } = await import(new URL('../../.claude/skills/web-test/scripts/engine/recording/narration.mjs', import.meta.url));
+    const tone = (name, amp) => {
+      const f = path.join(dir, name);
+      execFileSync(resolveFfmpeg(), ['-y', '-v', 'error', '-f', 'lavfi', '-i', `sine=frequency=1000:duration=3,volume=${amp}`, '-c:a', 'libmp3lame', f]);
+      return f;
+    };
+    const quiet = phraseGain(tone('quiet.mp3', 0.3), resolveFfmpeg());   // ≈ −32 LUFS
+    const near = phraseGain(tone('near.mp3', 1.4), resolveFfmpeg());    // ≈ −18.6 LUFS
+    const silent = phraseGain(tone('silent.mp3', 0), resolveFfmpeg());
+    log(`gains: quiet ${quiet} dB, near ${near} dB, silent ${silent} dB`);
+    assert.ok(quiet > 8 && quiet <= 15, `тихая фраза поднимается (${quiet} dB)`);
+    assert.equal(near, 0, `фраза у уровня речи (в пределах 1 дБ) не меняется (${near} dB)`);
+    assert.equal(silent, 0, 'тишина не поднимается');
+  });
+
+  // Ключа ElevenLabs в стенде нет: ответ /with-timestamps подделан — звук в base64 и время каждого символа
+  await step('elevenlabs: синтез с разметкой — звук из audio_base64, время слов из времени символов', async () => {
+    const { execFileSync } = await import('child_process');
+    const fs = await import('fs');
+    const { synthesizeCached, wordsFileOf } = await import(new URL('../../.claude/skills/web-test/scripts/engine/recording/tts.mjs', import.meta.url));
+    const mp3 = execFileSync(resolveFfmpeg(), ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono',
+      '-t', '1', '-c:a', 'libmp3lame', '-f', 'mp3', '-']);
+    const text = 'Раз, два.';
+    const chars = [...text];
+    const reqs = [];
+    let alignment = { characters: chars, character_start_times_seconds: chars.map((_, i) => i * 0.1), character_end_times_seconds: chars.map((_, i) => i * 0.1 + 0.1) };
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      reqs.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ audio_base64: mp3.toString('base64'), alignment }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    try {
+      const r = await synthesizeCached(text, { provider: 'elevenlabs', apiKey: 'test', speed: 1.1, cache: false, tempDir: dir, words: true });
+      assert.match(reqs[0].url, /\/v1\/text-to-speech\/[^/]+\/with-timestamps$/, 'синтез с разметкой');
+      assert.deepEqual(reqs[0].body.voice_settings, { speed: 1.1 }, 'скорость — как прежде');
+      assert.ok(r.seconds > 0.9 && r.seconds < 1.2, `звук из audio_base64 (${r.seconds} s)`);
+      const words = JSON.parse(fs.readFileSync(wordsFileOf(r.file), 'utf8'));
+      log(`elevenlabs words: ${JSON.stringify(words)}`);
+      assert.deepEqual(words, [{ w: 'Раз,', s: 0, e: 0.4 }, { w: 'два.', s: 0.5, e: 0.9 }], 'слова из символов: начало первого, конец последнего');
+
+      // свой apiUrl: параметры сохраняются, потоковый /stream заменяется; ответ без разметки — звук есть, слов нет ([])
+      alignment = null;
+      const r2 = await synthesizeCached(text, { provider: 'elevenlabs', apiKey: 'test', cache: false, tempDir: dir, words: true,
+        apiUrl: 'https://tts.example.test/v1/text-to-speech/abc/stream?output_format=mp3_44100_128' });
+      assert.equal(reqs[1].url, 'https://tts.example.test/v1/text-to-speech/abc/with-timestamps?output_format=mp3_44100_128', 'адрес с разметкой');
+      assert.ok(r2.seconds > 0.9, 'звук сохранён');
+      assert.deepEqual(JSON.parse(fs.readFileSync(wordsFileOf(r2.file), 'utf8')), [], 'без разметки — пустой список (фраза не синтезируется снова)');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  await step('showCaption без текста (только озвучка): плашки на странице нет, прежняя подпись убирается', async () => {
+    const plate = async () => (await getPage()).evaluate(() => !!document.getElementById('__web_test_caption'));
+    await showCaption('Видимая подпись');
+    assert.equal(await plate(), true, 'обычная подпись видна');
+    await showCaption('', { speech: 'Фраза только для озвучки' });
+    assert.equal(await plate(), false, 'пустой текст — плашки нет (не пустая полоса)');
+    await showCaption('', { speech: 'Ещё одна фраза' });
+    assert.equal(await plate(), false, 'и не появляется на следующей');
+    await hideCaption();
   });
 }

@@ -4,31 +4,30 @@ Record browser automation sessions as MP4 video files. Uses CDP `Page.startScree
 
 ## Prerequisites
 
-**ffmpeg** must be installed. Choose один из вариантов:
+**ffmpeg** must be installed. Any one of:
 
-### Вариант 1: в проект (рекомендуется)
+### Option 1: in the project (recommended)
 
-Скачать essentials build с https://www.gyan.dev/ffmpeg/builds/, распаковать в `tools/ffmpeg/` проекта:
+Download an essentials build from https://www.gyan.dev/ffmpeg/builds/ and unpack it into the project's `tools/ffmpeg/`:
 
 ```
 tools/ffmpeg/
 ├── bin/
-│   ├── ffmpeg.exe      ← этот файл ищет startRecording()
+│   ├── ffmpeg.exe      ← the file startRecording() looks for
 │   ├── ffplay.exe
 │   └── ffprobe.exe
 └── ...
 ```
 
-Код автоматически найдёт `tools/ffmpeg/bin/ffmpeg.exe` — ничего больше настраивать не нужно.
+`tools/ffmpeg/bin/ffmpeg.exe` is found by itself — nothing else to set up.
 
-### Вариант 2: глобально (один раз на машину)
+### Option 2: globally (once per machine)
 
-Скачать, распаковать в любой каталог (напр. `C:\tools\ffmpeg`), добавить `bin/` в системный PATH.
-После этого ffmpeg доступен во всех проектах.
+Unpack it anywhere (e.g. `C:\tools\ffmpeg`) and add `bin/` to the system PATH. Every project then has ffmpeg.
 
-### Вариант 3: через .v8-project.json (общий путь)
+### Option 3: in .v8-project.json (a shared path)
 
-Чтобы не копировать ffmpeg в каждый проект, указать путь в конфиге:
+To avoid a copy in every project, give the path in the config:
 
 ```json
 {
@@ -36,15 +35,15 @@ tools/ffmpeg/
 }
 ```
 
-Движок подхватит это поле сам (запись, озвучка, слайды).
+The engine picks this field up itself (recording, narration, slides).
 
-### Порядок поиска ffmpeg
+### Where ffmpeg is looked for
 
-1. `opts.ffmpegPath` — явный путь в параметре
-2. `ffmpegPath` из `.v8-project.json` (от корня проекта)
-3. `FFMPEG_PATH` — переменная окружения
-4. `ffmpeg` — в системном PATH
-5. `tools/ffmpeg/bin/ffmpeg.exe` — относительно корня проекта
+1. `opts.ffmpegPath` — an explicit path in the call
+2. `ffmpegPath` in `.v8-project.json` (from the project root)
+3. `FFMPEG_PATH` — environment variable
+4. `ffmpeg` — on the system PATH
+5. `tools/ffmpeg/bin/ffmpeg.exe` — from the project root
 
 ## API
 
@@ -95,16 +94,42 @@ Display a text overlay on the page (visible in recording). Calling again updates
 | `opts.color` | string | `'#fff'` | Text color |
 | `opts.speech` | string \| false | - | TTS narration text. Omit = use displayed text, string = custom narration, false = skip narration. Write it as spoken: `'один эс'`, not `'1С'` (a warning names such words) |
 | `opts.voice` | string | - | Per-caption voice override (provider-specific voice name/ID). Used by `addNarration` instead of the global voice |
+| `opts.speed` | number | - | Per-caption speaking speed (see **Speaking speed** under Narration → Configuration) |
 
 When `text` is empty but `speech` is a string, the caption is still recorded for TTS (no visible overlay). Useful for narration-only captions (e.g. podcast mode).
 
 The overlay uses `pointer-events: none` — does not interfere with clicking.
 
-**Smart TTS wait** (during recording): `showCaption` automatically pauses for the speech duration — the phrase's real length when it is already in the TTS cache (synthesized ahead or recorded before; cache key: the `.v8-project.json` `tts` settings + `opts.voice`), otherwise an estimate (default ~70ms per character, min 2s; configurable via `startRecording({ speechRate })`). The next `wait()` call accounts for this — if the explicit pause is shorter than the TTS wait already done, no extra delay is added. If longer, only the remaining difference is waited. This means script authors don't need to calculate TTS timing manually.
+The caption is one for the session: with several contexts (pages) it stays on the page it was shown on, and a new caption or `hideCaption()` takes it off the others too.
+
+**Smart TTS wait** (during recording): `showCaption` automatically pauses for the speech duration — the phrase's real length when it is already in the TTS cache (synthesized ahead or recorded before; cache key: the `.v8-project.json` `tts` settings + `opts.voice` / `opts.speed`), otherwise an estimate (default ~70ms per character, min 2s; configurable via `startRecording({ speechRate })`). The next `wait()` call accounts for this — if the explicit pause is shorter than the TTS wait already done, no extra delay is added. If longer, only the remaining difference is waited. This means script authors don't need to calculate TTS timing manually.
 
 ### `hideCaption()`
 
 Remove the caption overlay.
+
+### `speak(text, opts?)` → `{ seconds, at(x, { lead }) }`
+
+One phrase in one take, actions on its words — a live page shown while the voice goes on:
+
+```js
+await prepareSlides([...slides, PHRASE]);       // a plain string: synthesized ahead with the slides
+await startRecording('video.mp4');
+const v = await speak(PHRASE);                  // the phrase starts now (goes to the narration)
+await v.at('функциональные блоки', { lead: 0.7 }); await highlightAndClick(...);
+await v.at('бизнес-процессы', { lead: 0.7 });      await highlightAndClick(...);
+await v.at('end');                              // the phrase is over
+```
+
+- `at(x)` waits till the word sounds: `x` — a word of the phrase (after the previous one), seconds from its start,
+  `'end'`, or `{ text, shift }` — as `at` of a slide step ([slides.md](slides.md#one-phrase-steps-on-its-words)).
+  `lead` — seconds before the word: a highlight first, the click lands on the word.
+- The voice is not cut or stretched for the page: when an action before took longer and `at` comes later than
+  0.15 s past its word, a warning says by how much (a bigger `lead`, or a later word).
+- `opts` — TTS options as in `showCaption` (`voice`, …); a phrase not synthesized ahead is synthesized at
+  `speak` (the page waits — a warning).
+- The next phrase (`showCaption`, a slide, another `speak`) waits while this one still sounds (a warning: end it
+  with `await v.at('end')`) — two voices never overlap. `--no-record` checks the words of `at` without a voice.
 
 ### Title and closing — `showSlide(spec, tts?)`
 
@@ -248,6 +273,13 @@ Add voiceover to recorded videos. Captions shown via `showCaption()` are automat
 }
 ```
 
+**Speaking speed** — `speed` in the TTS options (`"speed": 1.15` here, or `{ ...TTS, speed: 1.15 }` in a script):
+1 or none is the voice's own pace, 1.15 is 15 % faster.
+Leave it out unless the voice is found too slow or too fast: 1.1–1.25 speeds it up noticeably and still sounds
+natural. Pass the same TTS object everywhere (`prepareSlides`, `showSlide`, `speak`, `showCaption`, `addNarration`):
+the whole video follows the pace and gets shorter, the music does not. Choose the speed before recording: a
+recorded video is voiced at the speed it was recorded with — for another one, record it again.
+
 For OpenAI-compatible provider:
 ```json
 {
@@ -293,13 +325,14 @@ Generate TTS and merge audio with video. Call after `stopRecording()`.
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `videoPath` | `string` | Path to the recorded MP4 file |
-| `opts.captions` | `Array` | Explicit captions (default: from last recording or `.captions.json`). Each caption may include a `voice` field to override the global voice for that segment |
+| `opts.captions` | `Array` | Explicit captions (default: from last recording or `.captions.json`). Each caption may include a `voice` / `speed` field to override the global one for that segment |
 | `opts.provider` | `string` | `'edge'` (default), `'openai'`, or `'elevenlabs'` |
 | `opts.voice` | `string` | Voice name (provider-specific; openai `cedar`/`marin` are not available on `tts-1`/`tts-1-hd`) |
 | `opts.apiKey` | `string` | API key (for openai) |
 | `opts.apiUrl` | `string` | Endpoint (for openai) |
 | `opts.model` | `string` | Model (for openai, default: `tts-1`) |
 | `opts.instructions` | `string` | Speaking style, for models that support it (openai, e.g. `gpt-4o-mini-tts`) |
+| `opts.speed` | `number` | Speaking speed (see **Speaking speed** above); a video recorded at a speed keeps it |
 | `opts.ffmpegPath` | `string` | Path to ffmpeg binary |
 | `opts.outputPath` | `string` | Output file (default: `video-narrated.mp4`) |
 | `opts.music` | `string | object` | Background music over the whole video, in speech pauses — see Background music; remembered in `.captions.json` for re-narration, `false` drops all music |
@@ -308,7 +341,7 @@ Generate TTS and merge audio with video. Call after `stopRecording()`.
 
 ### `getCaptions()`
 
-Returns captions from the current or last recording: `Array<{ text, speech, time, voice? }>`.
+Returns captions from the current or last recording: `Array<{ text, speech, time, voice?, speed? }>`.
 
 ### Example: Record and narrate
 
@@ -347,7 +380,7 @@ await withMusic('focus', async () => { /* long actions in 1C without speech */ }
 Presets (generated, no licence needed): `bright`, `warm`, `calm`, `focus`, `uplift`, `uplift-soft` — or a file path
 (`'audio/track.mp3'`, its licence is yours to check); `{ preset | file, level }` sets the level (dB, default −22).
 `play` takes `--music=bright`. Seams are handled: one music in a row flows on, short gaps are bridged, different
-music cross-fades. Music helps on titles, showcases and silent stretches; under a dialogue or a dense explanation it
+music cross-fades; at the end it fades out over the closing pause. Music helps on titles, showcases and silent stretches; under a dialogue or a dense explanation it
 distracts — keep one preset per video.
 
 ## Troubleshooting

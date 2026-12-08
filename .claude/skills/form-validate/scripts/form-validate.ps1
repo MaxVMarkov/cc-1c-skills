@@ -1,4 +1,4 @@
-﻿# form-validate v1.41 — Validate 1C managed form
+﻿# form-validate v1.45 — Validate 1C managed form
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -8,7 +8,11 @@ param(
 
 	[switch]$Detailed,
 
-	[int]$MaxErrors = 30
+	[int]$MaxErrors = 30,
+
+	[string]$ContextFormPath,
+
+	[string]$ModulePath
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,10 +46,23 @@ if (-not (Test-Path $FormPath)) {
 	exit 1
 }
 
+if ($ContextFormPath -and -not (Test-Path -LiteralPath $ContextFormPath -PathType Leaf)) {
+	Write-Error "Context form file not found: $ContextFormPath"
+	exit 1
+}
+$contextPath = (Resolve-Path -LiteralPath $(if ($ContextFormPath) { $ContextFormPath } else { $FormPath })).ProviderPath
+if ($ModulePath -and -not (Test-Path -LiteralPath $ModulePath -PathType Leaf)) {
+	Write-Error "Module file not found: $ModulePath"
+	exit 1
+}
+$formModulePath = if ($ModulePath) { $ModulePath } else { Join-Path (Split-Path $contextPath -Parent) "Form/Module.bsl" }
+
+$resolvedFormPath = (Resolve-Path $FormPath).ProviderPath
+
 $xmlDoc = New-Object System.Xml.XmlDocument
 $xmlDoc.PreserveWhitespace = $false
 try {
-	$xmlDoc.Load((Resolve-Path $FormPath).ProviderPath)
+	$xmlDoc.Load($resolvedFormPath)
 } catch {
 	Write-Host "[ERROR] XML parse error: $($_.Exception.Message)"
 	Write-Host ""
@@ -121,7 +138,7 @@ function Get-ExtBodyOwner([string]$bodyPath) {
 # обработка/отчёт. Ближайший побеждает: автономная обработка остаётся автономной, даже если её
 # исходники лежат внутри дерева с Configuration.xml (типовая раскладка проекта: src/cf рядом с
 # src/epf). Иначе её собственные External*-типы считались бы ошибкой.
-$script:dumpAnchor = Find-DumpAnchor (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent)
+$script:dumpAnchor = Find-DumpAnchor (Split-Path $contextPath -Parent)
 $script:isConfigContext = [bool]($script:dumpAnchor -and [System.IO.Path]::GetFileName($script:dumpAnchor) -eq "Configuration.xml")
 
 # --- Counters ---
@@ -176,10 +193,84 @@ function Get-FormatRank([string]$ver) {
 	return 0
 }
 
+# Чужой файл → подсказка правильного валидатора. Общий эталон (семья foreign_validator_hint);
+# тело копируется во все *-validate без изменений. Возвращает $null, если корень не распознан
+# или неоднозначен (Configuration без маркеров или с обоими наборами).
+function Get-ForeignValidatorHint($Root, $Path) {
+	if (-not $Root) { return $null }
+	$mdNs = "http://v8.1c.ru/8.3/MDClasses"
+	$mxNs = "http://v8.1c.ru/8.2/data/spreadsheet"
+	$mxDocNs = "http://v8.1c.ru/spreadsheet/document"
+	$typeHints = @{
+		"ExternalDataProcessor" = @("an external data processor", "epf-validate")
+		"ExternalReport"        = @("an external report", "erf-validate")
+		"Subsystem"             = @("a subsystem", "subsystem-validate")
+		"XDTOPackage"           = @("an XDTO package", "xdto-validate")
+	}
+	$rootHints = @{
+		"Form"                  = @("a managed form", "form-validate")
+		"Rights"                = @("a role", "role-validate")
+		"CommandInterface"      = @("a command interface", "interface-validate")
+		"DataCompositionSchema" = @("a data composition schema", "skd-validate")
+	}
+	$rootName = $Root.LocalName
+	$rootNs = $Root.NamespaceURI
+	$family = $null
+	$skill = $null
+	if ($rootName -eq "MetaDataObject" -and $rootNs -eq $mdNs) {
+		$typeNodes = @()
+		foreach ($c in $Root.ChildNodes) {
+			if ($c.NodeType -eq 'Element' -and $c.NamespaceURI -eq $mdNs) { $typeNodes += $c }
+		}
+		if ($typeNodes.Count -ne 1) { return $null }
+		$typeName = $typeNodes[0].LocalName
+		if ($typeName -eq "Configuration") {
+			$props = $null
+			foreach ($c in $typeNodes[0].ChildNodes) {
+				if ($c.NodeType -eq 'Element' -and $c.LocalName -ceq "Properties" -and $c.NamespaceURI -eq $mdNs) { $props = $c; break }
+			}
+			$hasExt = $false
+			$hasBase = $false
+			if ($props) {
+				foreach ($p in $props.ChildNodes) {
+					if ($p.NodeType -ne 'Element') { continue }
+					if ($p.LocalName -ceq "ObjectBelonging" -or $p.LocalName -ceq "ConfigurationExtensionPurpose") { $hasExt = $true }
+					if ($p.LocalName -ceq "CompatibilityMode" -or $p.LocalName -ceq "DataLockControlMode" -or $p.LocalName -ceq "ObjectAutonumerationMode") { $hasBase = $true }
+				}
+			}
+			if ($hasExt -and -not $hasBase) { $family = "a configuration extension root"; $skill = "cfe-validate" }
+			elseif ($hasBase -and -not $hasExt) { $family = "a configuration root"; $skill = "cf-validate" }
+			else { return $null }
+		} elseif ($typeHints.ContainsKey($typeName)) {
+			$family = $typeHints[$typeName][0]
+			$skill = $typeHints[$typeName][1]
+		} else {
+			$family = "a metadata object"
+			$skill = "meta-validate"
+		}
+	} elseif ((($rootName -ceq "document") -and ($rootNs -eq $mxNs)) -or (($rootName -ceq "SpreadsheetDocument") -and ($rootNs -eq $mxDocNs))) {
+		$family = "a spreadsheet document"
+		$skill = "mxl-validate"
+	} elseif ($rootHints.ContainsKey($rootName)) {
+		$family = $rootHints[$rootName][0]
+		$skill = $rootHints[$rootName][1]
+	} else {
+		return $null
+	}
+	$invoke = if ($Path) { "use /$skill `"$Path`"" } else { "use /$skill" }
+	return [pscustomobject]@{
+		Family  = $family
+		Skill   = $skill
+		Error   = "1. Wrong validator: this is $family — $invoke"
+		Warning = "1. Wrong validator: this is $family — $invoke; only the basic structure was checked here"
+	}
+}
+
 # --- Form name from path ---
 
-$formName = [System.IO.Path]::GetFileNameWithoutExtension($FormPath)
-$parentDir = [System.IO.Path]::GetDirectoryName($FormPath)
+$displayPath = if ($ContextFormPath) { $contextPath } else { $FormPath }
+$formName = [System.IO.Path]::GetFileNameWithoutExtension($displayPath)
+$parentDir = [System.IO.Path]::GetDirectoryName($displayPath)
 if ($parentDir) {
 	$extDir = [System.IO.Path]::GetFileName($parentDir)
 	if ($extDir -eq "Ext") {
@@ -189,6 +280,15 @@ if ($parentDir) {
 }
 
 if ($Detailed) { Write-Header }
+
+$foreignHint = Get-ForeignValidatorHint $root $resolvedFormPath
+if ($foreignHint -and $foreignHint.Skill -ne "form-validate") {
+	Report-Error $foreignHint.Error
+	$checks = $script:okCount + $errors + $warnings
+	Write-Host ""
+	Write-Host "=== Result: $errors errors, $warnings warnings ($checks checks) ==="
+	exit 1
+}
 
 # Early BaseForm detection (used in Check 5 to skip base element DataPath validation)
 $hasBaseForm = ($root.SelectSingleNode("f:BaseForm", $nsMgr) -ne $null)
@@ -1032,8 +1132,7 @@ if (-not $stopped) {
 
 if (-not $stopped) {
 	$formVer = $root.GetAttribute("version")
-	$formFull = (Resolve-Path $FormPath).ProviderPath
-	$ownerPath = Get-ExtBodyOwner $formFull
+	$ownerPath = Get-ExtBodyOwner $contextPath
 	$ownerVer = if ($ownerPath) { Get-RootVersion $ownerPath } else { $null }
 	$dumpVer = if ($script:dumpAnchor) { Get-RootVersion $script:dumpAnchor } else { $null }
 
@@ -2361,9 +2460,8 @@ function Get-ModuleOutline([string[]]$lines) {
 $script:handlerArgPrefix = '(?:(?:ПодключитьОбработчикОжидания|AttachIdleHandler|ОписаниеОповещения|NotifyDescription)\s*\((?<a>[^,]*)|(?:УстановитьДействие|SetAction)\s*\([^,]*,(?<a>[^,]*)|\.(?:Действие|Action)\s*=(?<a>[^;]*))$'
 
 if (-not $stopped) {
-	$modulePath = Join-Path (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent) "Form/Module.bsl"
-	$moduleText = if (Test-Path -LiteralPath $modulePath) { Read-ModuleText $modulePath } else { $null }
-	if (-not (Test-Path -LiteralPath $modulePath)) {
+	$moduleText = if (Test-Path -LiteralPath $formModulePath) { Read-ModuleText $formModulePath } else { $null }
+	if (-not (Test-Path -LiteralPath $formModulePath)) {
 		Report-OK "22. Form module handlers: no module — skipped"
 	} elseif ($null -eq $moduleText) {
 		Report-Warn "22. Form module is not UTF-8 — handlers are not checked"
@@ -2490,11 +2588,10 @@ function Get-FormAttributeMap {
 # с указанным именем уже определена». Загрузка XML и обновление конфигурации этого не показывают — ошибка
 # всплывает при первом обращении к форме. Локальная Перем в процедуре реквизит перекрывает, это допустимо.
 if (-not $stopped) {
-	$modulePath = Join-Path (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent) "Form/Module.bsl"
-	if (-not (Test-Path -LiteralPath $modulePath)) {
+	if (-not (Test-Path -LiteralPath $formModulePath)) {
 		Report-OK "24. Module variables: no module — skipped"
 	} else {
-		$moduleText = Read-ModuleText $modulePath
+		$moduleText = Read-ModuleText $formModulePath
 		if ($null -eq $moduleText) {
 			Report-Warn "24. Form module is not UTF-8 — module variables are not checked"
 		} else {

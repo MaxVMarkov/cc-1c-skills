@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-create v1.24 — Create 1C information base
+# db-create v1.26 — Create 1C information base
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -235,10 +235,10 @@ IBCMD_OWNED_KEYS = [
     "--user", "--password", "--dbms", "--db-server", "--db-name",
     "--db-user", "--db-pwd",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N", "/ConfigurationRepositoryN", "/ConfigurationRepositoryP"]
 # `--db-user` маскируется по ключу, а не заменой литерала: короткое имя вроде «sa»
 # вырезало бы половину печатаемой строки (проверено: config save превращался в config ***ve).
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--db-user"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--db-user", "--user"]
 
 
 def arg_key_match(token, key):
@@ -436,10 +436,17 @@ def file_ib_created(ib_path):
     return os.path.isfile(f) and os.path.getsize(f) > 0
 
 
+IBCMD_NOUSER_TIMEOUT_SEC = 10
+
 IBCMD_NOUSER_HINT = (
     "[ibcmd] No -UserName/-Password given; the infobase may require authentication. "
     "On Windows ibcmd reads credentials from the console (stdin is ignored), so this "
     "call may block instead of failing. Re-run with -UserName and -Password.\n"
+)
+
+IBCMD_ABORTED = (
+    "[ibcmd] Aborted after %d s without answering - ibcmd was waiting for the infobase "
+    "login at the console. Pass -UserName and -Password.\n" % IBCMD_NOUSER_TIMEOUT_SEC
 )
 
 
@@ -517,14 +524,20 @@ def decode_platform_bytes(data):
 def run_ibcmd(cmd, has_username=False, warn_no_user=True):
     """Run an ibcmd command non-interactively.
 
-    The closed stdin (EOF) makes ibcmd's auth prompt fast-fail instead of hanging.
-    On Windows without -UserName ibcmd reads the console directly and may still block —
-    that residual case is flagged via IBCMD_NOUSER_HINT (model-facing).
+    On Windows without a login ibcmd re-prints the login prompt forever — closed stdin does
+    not stop it (measured on 8.5.1.1529, on both a file and a server base, including a base
+    whose users are not defined at all). Such a run is bounded and killed; a run that was
+    given -UserName is expected to answer, so it is never bounded. IBCMD_NOUSER_HINT warns
+    about it before the call (model-facing).
     """
-    if warn_no_user and os.name == "nt" and not has_username:
+    bounded = warn_no_user and os.name == "nt" and not has_username
+    if bounded:
         sys.stdout.write(IBCMD_NOUSER_HINT)
+        # flush нужен: stdout буферизуется при перенаправлении, а зависший запуск убивают
         sys.stdout.flush()
-    r = run_platform_process(cmd)
+    r = run_platform_process(cmd, timeout=IBCMD_NOUSER_TIMEOUT_SEC if bounded else None)
+    if bounded and r.timed_out:
+        print(IBCMD_ABORTED, end="")
     r.stdout = decode_platform_bytes(r.stdout)
     r.stderr = decode_platform_bytes(r.stderr)
     return r
@@ -561,6 +574,17 @@ def quote_if_needed(token):
     if token and (" " in token or "\t" in token) and '"' not in token:
         return f'"{token}"'
     return token
+
+
+def quote_text(value):
+    """Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    command line. A lone quote inside the value ends it, and the rest is dropped silently
+    (замер 2026-11-14: «-comment» хранилища сохраняется до кавычки, exit 0); 1C reads a
+    doubled quote as one, «\\"» не понимает. On POSIX too: 1cv8 parses quotes inside each
+    argv element the same way (замер на darwin, 8.3.27), so the quote is doubled on every OS;
+    there run_v8 strips only the framing pair and leaves the doubled quote inside."""
+    value = str(value)    # a registry value may be a JSON number
+    return '"%s"' % value.replace('"', '""')
 
 
 def run_v8(v8path, arguments):
@@ -759,7 +783,7 @@ def main():
         # --- Add to list ---
         if args.AddToList:
             if args.ListName:
-                arguments.extend(["/AddToList", f'"{args.ListName}"'])
+                arguments.extend(["/AddToList", quote_text(args.ListName)])
             else:
                 arguments.append("/AddToList")
 

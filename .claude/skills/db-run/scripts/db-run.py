@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-run v1.17 — Launch 1C:Enterprise
+# db-run v1.19 — Launch 1C:Enterprise
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -7,8 +7,10 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
@@ -165,8 +167,8 @@ IBCMD_OWNED_KEYS = [
     "--import", "--export", "--apply", "--force", "--create-database",
     "--user", "--password",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP"]
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N", "/ConfigurationRepositoryN", "/ConfigurationRepositoryP"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--db-user", "--user"]
 
 
 def arg_key_match(token, key):
@@ -382,13 +384,153 @@ def resolve_v8path(v8path, args):
     return v8path
 
 
-def _redact(text, *secrets):
-    """Redact literal secret values (password, user) from a display string —
-    precise, never touches lookalike paths."""
-    for s in secrets:
-        if s:
-            text = text.replace(s, "***")
-    return text
+
+
+def quote_if_needed(token):
+    """Extra arguments come from the caller unquoted; the 1cv8 command line is joined
+    verbatim, so a token with a space needs quotes of its own."""
+    if token and (" " in token or "\t" in token) and '"' not in token:
+        return f'"{token}"'
+    return token
+
+
+def quote_text(value):
+    """Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    command line. A lone quote inside the value ends it, and the rest is dropped silently
+    (замер 2026-11-14: «-comment» хранилища сохраняется до кавычки, exit 0); 1C reads a
+    doubled quote as one, «\\"» не понимает. On POSIX too: 1cv8 parses quotes inside each
+    argv element the same way (замер на darwin, 8.3.27), so the quote is doubled on every OS;
+    there run_v8 strips only the framing pair and leaves the doubled quote inside."""
+    value = str(value)    # a registry value may be a JSON number
+    return '"%s"' % value.replace('"', '""')
+
+
+def v8_value(value):
+    """A value in 1C command-line syntax: framed in quotes, an inner quote doubled. Windows joins
+    the line verbatim; on POSIX the framing quotes are stripped for argv (strip_framing_quotes).
+    The /@ file, when secureCommandLine is on, keeps the framed form — it is 1C syntax there."""
+    return quote_text(value)
+
+
+def strip_framing_quotes(a):
+    """Снять с токена один слой обрамляющих кавычек для POSIX argv. Склеенные ключи
+    (/N"user") теряют только кавычки значения; кавычка внутри значения уже удвоена."""
+    if len(a) > 1 and a[0] == '"' and a[-1] == '"':
+        return a[1:-1]
+    if a[0:1] == "/" and a[-1:] == '"' and '"' in a[:-1]:
+        i = a.index('"')
+        return a[:i] + a[i + 1:-1]
+    return a
+
+
+def secure_command_line_enabled(args):
+    """Project option: pass the 1cv8 command line through a /@ file so the password never
+    reaches argv. databases[].secureCommandLine wins over the root key; only a JSON boolean
+    is accepted — bool("false") would be True, so strings and numbers are rejected."""
+    pf = _sg_find_v8project(os.getcwd())
+    if not pf:
+        return False
+    try:
+        with open(pf, encoding="utf-8-sig") as f:
+            proj = json.load(f)
+    except Exception as e:
+        print("Error: cannot parse %s: %s" % (pf, e))
+        sys.exit(1)
+    db = find_project_database(args)
+    if db is not None and "secureCommandLine" in db:
+        v = db["secureCommandLine"]
+        if isinstance(v, bool):
+            return v
+        print("Error: secureCommandLine in databases[] must be a JSON boolean (true/false), got: %r" % (v,))
+        sys.exit(1)
+    if "secureCommandLine" in proj:
+        v = proj["secureCommandLine"]
+        if isinstance(v, bool):
+            return v
+        print("Error: secureCommandLine in %s must be a JSON boolean (true/false), got: %r" % (pf, v))
+        sys.exit(1)
+    return False
+
+
+def build_platform_launch(platform_path, arguments, engine, secure):
+    """Launch plan: what to print, what to run, what to remove. Secure (1cv8 only): the whole
+    command goes into a one-line /@ file in a private temp dir; otherwise the arguments run as
+    is. The display is always a masked projection."""
+    projection = " ".join(format_args_for_display(arguments, engine))
+    if not secure:
+        return {"arguments": arguments, "display": projection,
+                "command_file": None, "projection": None}
+    if engine != "1cv8":
+        print("Error: secureCommandLine is supported for 1cv8 only (ibcmd has no parameter-file mode)")
+        sys.exit(1)
+    line = " ".join(arguments)
+    if not line:
+        print("Error: empty platform command")
+        sys.exit(1)
+    if "\r" in line or "\n" in line or "\0" in line:
+        print("Error: the platform command contains a line break or NUL; a /@ file is one line. "
+              "Disable secureCommandLine for this base.")
+        sys.exit(1)
+    # POSIX: only /tmp — the /@ path must be ASCII without spaces, otherwise the platform hangs.
+    base_dir = "/tmp" if os.name != "nt" else None
+    d = tempfile.mkdtemp(prefix="1c_secure_", dir=base_dir)
+    try:
+        if os.name == "nt":
+            user = os.environ.get("USERNAME", "")
+            # Только владелец: снимаем наследование, убираем SYSTEM, Администраторов и
+            # OWNER RIGHTS (по SID — имена локализованы) и выдаём доступ владельцу.
+            r = subprocess.run(["icacls", d, "/inheritance:r",
+                                "/grant:r", user + ":F",
+                                "/remove:g", "*S-1-5-18", "*S-1-5-32-544", "*S-1-3-4"],
+                               capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError("icacls failed: " + r.stderr.decode("cp866", "replace").strip())
+        elif not d.isascii() or " " in d:
+            raise RuntimeError("the /@ path must be ASCII without spaces: %s" % d)
+        file = os.path.join(d, "command.txt")
+        enc = "mbcs" if os.name == "nt" else "utf-8"
+        data = line.encode(enc)  # strict: a UnicodeEncodeError of the ANSI codepage is meaningful
+        fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        with open(file, "rb") as f:
+            if f.read().decode(enc) != line:
+                raise RuntimeError("read-back differs from the command built")
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        hint = (" It is written in the system ANSI codepage on Windows, so a password, path "
+                "or comment outside it cannot be used." if os.name == "nt" else "")
+        print("Error: cannot prepare the /@ file: %s.%s Disable secureCommandLine for this base "
+              "or change the value." % (e, hint))
+        sys.exit(1)
+    token = '/@"%s"' % file if os.name == "nt" else "/@%s" % file
+    return {"arguments": [token], "display": token, "command_file": file,
+            "projection": projection}
+
+
+def remove_platform_launch(plan):
+    if plan and plan.get("command_file"):
+        shutil.rmtree(os.path.dirname(plan["command_file"]), ignore_errors=True)
+
+
+def remove_stale_secure_dirs():
+    """Фоновый запуск не ждёт GUI: /@-файл нельзя удалить сразу. Устаревшие каталоги
+    (старше суток) подметаем при следующем запуске."""
+    root = "/tmp" if os.name != "nt" else tempfile.gettempdir()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        if not name.startswith("1c_secure_"):
+            continue
+        p = os.path.join(root, name)
+        try:
+            if now - os.path.getmtime(p) > 24 * 3600:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def main():
@@ -440,19 +582,20 @@ def main():
     if not args.InfoBasePath and (not args.InfoBaseServer or not args.InfoBaseRef):
         print("Error: specify -InfoBasePath or -InfoBaseServer + -InfoBaseRef")
         sys.exit(1)
+    remove_stale_secure_dirs()
 
     # --- Build arguments ---
     arguments = ["ENTERPRISE"]
 
     if args.InfoBaseServer and args.InfoBaseRef:
-        arguments.extend(["/S", f"{args.InfoBaseServer}/{args.InfoBaseRef}"])
+        arguments.extend(["/S", v8_value(f"{args.InfoBaseServer}/{args.InfoBaseRef}")])
     else:
-        arguments.extend(["/F", args.InfoBasePath])
+        arguments.extend(["/F", v8_value(args.InfoBasePath)])
 
     if args.UserName:
-        arguments.append(f"/N{args.UserName}")
+        arguments.append("/N" + v8_value(args.UserName))
     if args.Password:
-        arguments.append(f"/P{args.Password}")
+        arguments.append("/P" + v8_value(args.Password))
 
     # --- Optional params ---
     execute = args.Execute
@@ -465,19 +608,36 @@ def main():
             execute = ""
 
     if execute:
-        arguments.extend(["/Execute", execute])
+        arguments.extend(["/Execute", v8_value(execute)])
     if args.CParam:
-        arguments.extend(["/C", args.CParam])
+        # Параметр запуска — свободный текст (часто JSON): кавычка внутри удваивается, иначе
+        # Предприятие молча обрезает его на ней (замер 2026-11-14).
+        arguments.extend(["/C", v8_value(args.CParam)])
     if args.URL:
-        arguments.extend(["/URL", args.URL])
+        arguments.extend(["/URL", v8_value(args.URL)])
 
     arguments.append("/DisableStartupDialogs")
-    arguments.extend(extra_args)
+    arguments.extend(quote_if_needed(a) for a in extra_args)
 
     # --- Execute (background) ---
     # Redact the password/user before printing the command line — never leak secrets.
-    print(f"Running: 1cv8.exe {_redact(' '.join(format_args_for_display(arguments, engine)), args.Password, args.UserName)}")
-    proc = subprocess.Popen([v8path] + arguments)
+    secure = secure_command_line_enabled(args)
+    plan = build_platform_launch(v8path, arguments, engine, secure)
+    print(f"Running: 1cv8.exe {plan['display']}")
+    if plan["command_file"]:
+        print(f"Command: {plan['projection']}")
+    # On Windows list2cmdline would turn a quote inside a value into «\\"», which 1cv8 does not
+    # read (замер 2026-11-14) — the command line is handed over ready-made, as in run_v8.
+    try:
+        if os.name == "nt":
+            proc = subprocess.Popen('"' + v8path + '" ' + " ".join(plan["arguments"]))
+        else:
+            proc = subprocess.Popen([v8path] + [strip_framing_quotes(a) for a in plan["arguments"]])
+    except Exception as e:
+        if plan["command_file"]:
+            remove_platform_launch(plan)
+        print(f"Error: cannot start 1C:Enterprise: {e}")
+        sys.exit(1)
 
     # --- Bounded early-exit check ---
     # The launch is a background GUI process, so we don't wait for completion. But a process
@@ -488,8 +648,15 @@ def main():
         time.sleep(0.2)
     rc = proc.poll()
     if rc is not None:
+        if plan["command_file"]:
+            remove_platform_launch(plan)
         print(f"Error: 1C:Enterprise exited immediately (code: {rc})")
         sys.exit(rc if rc and rc > 0 else 1)
+    if plan["command_file"]:
+        if proc.poll() is not None:
+            remove_platform_launch(plan)
+        else:
+            print("[note] the /@ file stays until the platform has read it; stale 1c_secure_* dirs are removed on the next run")
     print(f"PID: {proc.pid}")
     print("1C:Enterprise launched")
 

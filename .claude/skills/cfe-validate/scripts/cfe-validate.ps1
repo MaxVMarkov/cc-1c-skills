@@ -1,4 +1,4 @@
-﻿# cfe-validate v1.37 — Validate 1C configuration extension structure (CFE)
+﻿# cfe-validate v1.41 — Validate 1C configuration extension structure (CFE)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -121,6 +121,79 @@ function Get-RootVersion([string]$xmlPath) {
 	$v = [regex]::Match($m.Groups[1].Value, '(?:^|\s)version="([^"]*)"')
 	if ($v.Success) { return $v.Groups[1].Value }
 	return $null
+}
+
+# Чужой файл → подсказка правильного валидатора. Общий эталон (семья foreign_validator_hint);
+# тело копируется во все *-validate без изменений. Возвращает $null, если корень не распознан
+# или неоднозначен (Configuration без маркеров или с обоими наборами).
+function Get-ForeignValidatorHint($Root, $Path) {
+	if (-not $Root) { return $null }
+	$mdNs = "http://v8.1c.ru/8.3/MDClasses"
+	$mxNs = "http://v8.1c.ru/8.2/data/spreadsheet"
+	$mxDocNs = "http://v8.1c.ru/spreadsheet/document"
+	$typeHints = @{
+		"ExternalDataProcessor" = @("an external data processor", "epf-validate")
+		"ExternalReport"        = @("an external report", "erf-validate")
+		"Subsystem"             = @("a subsystem", "subsystem-validate")
+		"XDTOPackage"           = @("an XDTO package", "xdto-validate")
+	}
+	$rootHints = @{
+		"Form"                  = @("a managed form", "form-validate")
+		"Rights"                = @("a role", "role-validate")
+		"CommandInterface"      = @("a command interface", "interface-validate")
+		"DataCompositionSchema" = @("a data composition schema", "skd-validate")
+	}
+	$rootName = $Root.LocalName
+	$rootNs = $Root.NamespaceURI
+	$family = $null
+	$skill = $null
+	if ($rootName -eq "MetaDataObject" -and $rootNs -eq $mdNs) {
+		$typeNodes = @()
+		foreach ($c in $Root.ChildNodes) {
+			if ($c.NodeType -eq 'Element' -and $c.NamespaceURI -eq $mdNs) { $typeNodes += $c }
+		}
+		if ($typeNodes.Count -ne 1) { return $null }
+		$typeName = $typeNodes[0].LocalName
+		if ($typeName -eq "Configuration") {
+			$props = $null
+			foreach ($c in $typeNodes[0].ChildNodes) {
+				if ($c.NodeType -eq 'Element' -and $c.LocalName -ceq "Properties" -and $c.NamespaceURI -eq $mdNs) { $props = $c; break }
+			}
+			$hasExt = $false
+			$hasBase = $false
+			if ($props) {
+				foreach ($p in $props.ChildNodes) {
+					if ($p.NodeType -ne 'Element') { continue }
+					if ($p.LocalName -ceq "ObjectBelonging" -or $p.LocalName -ceq "ConfigurationExtensionPurpose") { $hasExt = $true }
+					if ($p.LocalName -ceq "CompatibilityMode" -or $p.LocalName -ceq "DataLockControlMode" -or $p.LocalName -ceq "ObjectAutonumerationMode") { $hasBase = $true }
+				}
+			}
+			if ($hasExt -and -not $hasBase) { $family = "a configuration extension root"; $skill = "cfe-validate" }
+			elseif ($hasBase -and -not $hasExt) { $family = "a configuration root"; $skill = "cf-validate" }
+			else { return $null }
+		} elseif ($typeHints.ContainsKey($typeName)) {
+			$family = $typeHints[$typeName][0]
+			$skill = $typeHints[$typeName][1]
+		} else {
+			$family = "a metadata object"
+			$skill = "meta-validate"
+		}
+	} elseif ((($rootName -ceq "document") -and ($rootNs -eq $mxNs)) -or (($rootName -ceq "SpreadsheetDocument") -and ($rootNs -eq $mxDocNs))) {
+		$family = "a spreadsheet document"
+		$skill = "mxl-validate"
+	} elseif ($rootHints.ContainsKey($rootName)) {
+		$family = $rootHints[$rootName][0]
+		$skill = $rootHints[$rootName][1]
+	} else {
+		return $null
+	}
+	$invoke = if ($Path) { "use /$skill `"$Path`"" } else { "use /$skill" }
+	return [pscustomobject]@{
+		Family  = $family
+		Skill   = $skill
+		Error   = "1. Wrong validator: this is $family — $invoke"
+		Warning = "1. Wrong validator: this is $family — $invoke; only the basic structure was checked here"
+	}
 }
 
 # --- Reference tables ---
@@ -358,6 +431,13 @@ $ns.AddNamespace("xs", "http://www.w3.org/2001/XMLSchema")
 $ns.AddNamespace("app", "http://v8.1c.ru/8.2/managed-application/core")
 
 $root = $xmlDoc.DocumentElement
+
+$foreignHint = Get-ForeignValidatorHint $root $resolvedPath
+if ($foreignHint -and $foreignHint.Skill -ne "cfe-validate") {
+	Report-Error $foreignHint.Error
+	& $finalize
+	exit 1
+}
 
 # --- Check 1: Root structure ---
 $check1Ok = $true
@@ -1594,31 +1674,31 @@ if (-not $script:stopped -and $script:formsWithText.Count -gt 0) {
 # Платформа: «Назначение прав доступа на заимствованные объекты основными ролями в
 # расширениях недопустимо». Роль вне <DefaultRoles> так делать вправе — проверяем только
 # основные. Ловится статически, а по симптому (отказ загрузки) причина не читается.
+$adoptedCache = @{}
+
+function Test-ObjectAdopted {
+	param([string]$typeName, [string]$objName)
+	$key = "$typeName.$objName"
+	if ($adoptedCache.ContainsKey($key)) { return $adoptedCache[$key] }
+	$adoptedCache[$key] = $false
+	if ($childTypeDirMap.ContainsKey($typeName)) {
+		$objPath = Join-Path (Join-Path $configDir $childTypeDirMap[$typeName]) "$objName.xml"
+		if (Test-Path $objPath) {
+			try {
+				$objDoc = New-Object System.Xml.XmlDocument
+				$objDoc.Load($objPath)
+				$objNs = New-Object System.Xml.XmlNamespaceManager($objDoc.NameTable)
+				$objNs.AddNamespace("md", "http://v8.1c.ru/8.3/MDClasses")
+				$ob = $objDoc.SelectSingleNode("/md:MetaDataObject/md:$typeName/md:Properties/md:ObjectBelonging", $objNs)
+				if ($ob -and $ob.InnerText -eq "Adopted") { $adoptedCache[$key] = $true }
+			} catch {}
+		}
+	}
+	return $adoptedCache[$key]
+}
+
 $defaultRoleNodes = @($cfgNode.SelectNodes("md:Properties/md:DefaultRoles/xr:Item", $ns))
 if ($defaultRoleNodes.Count -gt 0) {
-	$adoptedCache = @{}
-
-	function Test-ObjectAdopted {
-		param([string]$typeName, [string]$objName)
-		$key = "$typeName.$objName"
-		if ($adoptedCache.ContainsKey($key)) { return $adoptedCache[$key] }
-		$adoptedCache[$key] = $false
-		if ($childTypeDirMap.ContainsKey($typeName)) {
-			$objPath = Join-Path (Join-Path $configDir $childTypeDirMap[$typeName]) "$objName.xml"
-			if (Test-Path $objPath) {
-				try {
-					$objDoc = New-Object System.Xml.XmlDocument
-					$objDoc.Load($objPath)
-					$objNs = New-Object System.Xml.XmlNamespaceManager($objDoc.NameTable)
-					$objNs.AddNamespace("md", "http://v8.1c.ru/8.3/MDClasses")
-					$ob = $objDoc.SelectSingleNode("/md:MetaDataObject/md:$typeName/md:Properties/md:ObjectBelonging", $objNs)
-					if ($ob -and $ob.InnerText -eq "Adopted") { $adoptedCache[$key] = $true }
-				} catch {}
-			}
-		}
-		return $adoptedCache[$key]
-	}
-
 	$check15Ok = $true
 	$check15Count = 0
 	foreach ($rn in $defaultRoleNodes) {
@@ -2698,6 +2778,71 @@ if (-not $script:stopped -and $childObjNode -and $propsNode) {
 		if ($numOv.Count -gt 0) {
 			Report-Error "20. Document.${n20}: numbering is overridden ($($numOv -join ', ')), but Numerator is not declared — the platform rejects the extension («… отключать контролируемость свойства «Нумератор» недопустимо»). Declare Numerator with the source value"
 		}
+	}
+}
+
+# --- Check 21: заимствованный объект с собственными предопределёнными ---
+# Платформа: «Для заимствованного объекта конфигурации, имеющего собственные предопределенные
+# элементы, отключать контролируемость данного свойства недопустимо». Нужны PropertyState
+# Predefined=Extended и явные кодовые свойства источника; PropertyState появился в 2.19.
+# Только Catalog/ПВХ: у планов счетов/видов расчёта состав предопределённых и свойства кода
+# другие — их проверка будет отдельной.
+if ($versionRank -ge 219 -and $childObjNode) {
+	$check21Count = 0
+	$check21Ok = $true
+	foreach ($c21Child in $childObjNode.ChildNodes) {
+		if ($script:stopped) { break }
+		if ($c21Child.NodeType -ne 'Element') { continue }
+		$c21Type = $c21Child.LocalName
+		if ($c21Type -notin @('Catalog','ChartOfCharacteristicTypes')) { continue }
+		if (-not $childTypeDirMap.ContainsKey($c21Type)) { continue }
+		$c21Name = $c21Child.InnerText.Trim()
+		if (-not $c21Name) { continue }
+		$c21Dir = Join-Path $configDir $childTypeDirMap[$c21Type]
+		$c21ObjFile = Join-Path $c21Dir "$c21Name.xml"
+		$c21PdFile = Join-Path (Join-Path (Join-Path $c21Dir $c21Name) "Ext") "Predefined.xml"
+		if (-not (Test-Path -LiteralPath $c21ObjFile) -or -not (Test-Path -LiteralPath $c21PdFile)) { continue }
+		if (-not (Test-ObjectAdopted $c21Type $c21Name)) { continue }
+
+		$check21Count++
+		$c21Map = Get-MdElementMap $c21ObjFile "$c21Type.$c21Name"
+		$c21El = $c21Map["$c21Type.$c21Name"]
+		if (-not $c21El) { continue }
+		$c21States = Get-MdPropStates $c21El
+		$c21StateKey = @($c21States.Keys | Where-Object { $_ -ieq 'Predefined' })[0]
+		$c21Shown = if ($c21StateKey) { $c21States[$c21StateKey] } else { '(missing)' }
+		if ($c21Shown -cne 'Extended') {
+			Report-Error "21. $c21Type.${c21Name}: Ext/Predefined.xml is present, but <xr:PropertyState> for Predefined is $c21Shown (expected Extended) — the platform refuses to apply the extension («… отключать контролируемость данного свойства недопустимо»). Run /meta-edit add-predefined"
+			$check21Ok = $false
+		}
+		$c21Props = $c21El.SelectSingleNode("*[local-name()='Properties']")
+		$c21Need = if ($c21Type -eq 'Catalog') { @('CodeLength','CodeType','CodeAllowedLength') } else { @('CodeLength','CodeAllowedLength') }
+		$c21Missing = @()
+		foreach ($c21Prop in $c21Need) {
+			$c21PropNode = if ($c21Props) { $c21Props.SelectSingleNode("*[local-name()='$c21Prop']") } else { $null }
+			if (-not $c21PropNode -or -not $c21PropNode.InnerText.Trim()) { $c21Missing += $c21Prop }
+		}
+		if ($c21Missing.Count -gt 0) {
+			Report-Error "21. $c21Type.${c21Name}: Ext/Predefined.xml is present, but Properties does not declare $($c21Missing -join ', ') — declare the source values with /meta-edit modify-property"
+			$check21Ok = $false
+		}
+		$c21PdDoc = New-Object System.Xml.XmlDocument
+		try { $c21PdDoc.Load($c21PdFile) } catch { continue }
+		$c21Bad = 0
+		foreach ($c21Item in $c21PdDoc.SelectNodes("//*[local-name()='Item']")) {
+			$c21Has = $false
+			foreach ($c21Gc in $c21Item.ChildNodes) {
+				if ($c21Gc.NodeType -eq 'Element' -and $c21Gc.LocalName -eq 'ExtensionState') { $c21Has = $true; break }
+			}
+			if (-not $c21Has) { $c21Bad++ }
+		}
+		if ($c21Bad -gt 0) {
+			Report-Warn "21. $c21Type.${c21Name}: $c21Bad item(s) in Ext/Predefined.xml have no <ExtensionState> — extension items must be Native"
+			$check21Ok = $false
+		}
+	}
+	if ($check21Count -gt 0 -and $check21Ok) {
+		Report-OK "21. Borrowed predefined: Predefined=Extended and code properties are declared ($check21Count checked)"
 	}
 }
 

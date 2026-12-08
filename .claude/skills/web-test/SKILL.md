@@ -73,6 +73,10 @@ The bound covers the script, not the 1C startup: `--timeout=<ms>`, `--timeout-mi
 
 `node $RUN play <slides.mjs> --out=<file.mp4>` — a narrated video from a module of slide specs, no 1C connection; `node $RUN preview <slides.mjs>` — a PNG per step first. See [slides.md](slides.md).
 
+### Other web pages
+
+An adjacent web system next to 1C in one video, or a video of a web product without 1C (`start <url> --web`) — `web.open`, `setActiveContext`, `web.highlight` / `web.mask`. See [web-pages.md](web-pages.md).
+
 ### Interactive mode (step-by-step development)
 
 ```bash
@@ -505,6 +509,7 @@ Clear filters. Without arguments clears all, with `{ field }` clears specific ba
 #### `getPage()` → Playwright Page (raw, for advanced scripting)
 #### `startRecording(path, opts?)` / `stopRecording()` → MP4 video recording (`{ force: true }` to restart if already recording)
 #### `showCaption(text, opts?)` / `hideCaption()` → text overlay on page
+#### `speak(text, opts?)` → one narrated phrase; `await v.at(word)` — act on its words ([recording.md](recording.md))
 #### `showSlide(spec, tts?)` / `hideSlide()` / `prepareSlides(specs, tts?)` → animated slides: title and closing cards ([recording.md](recording.md)), presentation inserts ([slides.md](slides.md)); a slides-only video without 1C — `run.mjs play` / `preview` ([slides.md](slides.md))
 #### `isRecording()` → boolean
 #### `setHighlight(on)` / `isHighlightMode()` → auto-highlight mode for video

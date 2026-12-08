@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# stub-db-create v1.23 — Create temp 1C infobase with metadata stubs for EPF/ERF build
+# stub-db-create v1.24 — Create temp 1C infobase with metadata stubs for EPF/ERF build
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -18,19 +18,29 @@ import time
 import uuid
 
 
+IBCMD_NOUSER_TIMEOUT_SEC = 10
+
 IBCMD_NOUSER_HINT = (
     "[ibcmd] No -UserName/-Password given; the infobase may require authentication. "
     "On Windows ibcmd reads credentials from the console (stdin is ignored), so this "
     "call may block instead of failing. Re-run with -UserName and -Password.\n"
 )
 
+IBCMD_ABORTED = (
+    "[ibcmd] Aborted after %d s without answering - ibcmd was waiting for the infobase "
+    "login at the console. Pass -UserName and -Password.\n" % IBCMD_NOUSER_TIMEOUT_SEC
+)
 
-def run_platform_process(cmd):
+
+def run_platform_process(cmd, timeout=None):
     """Run the platform with stdin closed (EOF) and capture its output.
 
     Waits for the process, not for EOF on its pipes: a process the platform leaves behind
     (crashpad_handler on 8.5) inherits them and keeps them open. By the time the platform
-    exits, what it wrote is already buffered; the reader threads get a second to drain it."""
+    exits, what it wrote is already buffered; the reader threads get a second to drain it.
+    timeout bounds the wait: an expired run is killed and reported with code -1 and no
+    output — a run stuck at the login prompt prints it forever, and its megabytes of noise
+    would bury the abort message."""
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     p.stdin.close()
     chunks = {p.stdout: [], p.stderr: []}
@@ -46,23 +56,34 @@ def run_platform_process(cmd):
     readers = [threading.Thread(target=drain, args=(s,), daemon=True) for s in (p.stdout, p.stderr)]
     for t in readers:
         t.start()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    timed_out = False
     try:
         while True:
             try:
                 returncode = p.wait(timeout=0.5)
                 break
             except subprocess.TimeoutExpired:
-                pass   # short waits: on Windows an endless one doesn't see Ctrl+C until the child exits
+                # short waits: on Windows an endless one doesn't see Ctrl+C until the child exits
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                    p.kill()
+                    p.wait()
+                    returncode = -1
+                    break
     except BaseException:
         # Like subprocess.run: an interrupt must not leave the platform running, holding the
         # infobase lock and the license
         p.kill()
         p.wait()
         raise
-    deadline = time.monotonic() + 1
+    drain_deadline = time.monotonic() + 1
     for t in readers:
-        t.join(max(0, deadline - time.monotonic()))
-    result = subprocess.CompletedProcess(cmd, returncode, b"".join(chunks[p.stdout]), b"".join(chunks[p.stderr]))
+        t.join(max(0, drain_deadline - time.monotonic()))
+    out = b"" if timed_out else b"".join(chunks[p.stdout])
+    err = b"" if timed_out else b"".join(chunks[p.stderr])
+    result = subprocess.CompletedProcess(cmd, returncode, out, err)
+    result.timed_out = timed_out
     # A pipe still held by a leftover process stays with its blocked reader
     for t, stream in zip(readers, (p.stdout, p.stderr)):
         if not t.is_alive():
@@ -169,14 +190,20 @@ def print_platform_output(result):
 def run_ibcmd(cmd, has_username=False, warn_no_user=True):
     """Run an ibcmd command non-interactively.
 
-    The closed stdin (EOF) makes ibcmd's auth prompt fast-fail instead of hanging.
-    On Windows without -UserName ibcmd reads the console directly and may still block —
-    that residual case is flagged via IBCMD_NOUSER_HINT (model-facing).
+    On Windows without a login ibcmd re-prints the login prompt forever — closed stdin does
+    not stop it (measured on 8.5.1.1529, on both a file and a server base, including a base
+    whose users are not defined at all). Such a run is bounded and killed; a run that was
+    given -UserName is expected to answer, so it is never bounded. IBCMD_NOUSER_HINT warns
+    about it before the call (model-facing).
     """
-    if warn_no_user and os.name == "nt" and not has_username:
-        sys.stderr.write(IBCMD_NOUSER_HINT)
-        sys.stderr.flush()
-    r = run_platform_process(cmd)
+    bounded = warn_no_user and os.name == "nt" and not has_username
+    if bounded:
+        sys.stdout.write(IBCMD_NOUSER_HINT)
+        # flush нужен: stdout буферизуется при перенаправлении, а зависший запуск убивают
+        sys.stdout.flush()
+    r = run_platform_process(cmd, timeout=IBCMD_NOUSER_TIMEOUT_SEC if bounded else None)
+    if bounded and r.timed_out:
+        print(IBCMD_ABORTED, end="")
     r.stdout = decode_platform_bytes(r.stdout)
     r.stderr = decode_platform_bytes(r.stderr)
     return r
@@ -207,8 +234,8 @@ IBCMD_OWNED_KEYS = [
     "--import", "--export", "--apply", "--force", "--create-database",
     "--user", "--password",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP"]
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N", "/ConfigurationRepositoryN", "/ConfigurationRepositoryP"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--db-user", "--user"]
 
 
 def arg_key_match(token, key):
