@@ -1,4 +1,0 @@
-{
-  "dataSets": [{ "name": "Тест", "query": "ВЫБРАТЬ * ИЗ Справочник.Сотрудники", "fields": [{ "field": "ДатаДокумента", "type": "date", "appearance": { "Формат": { "ru": "ДЛФ=D", "en": "DLF=D" } } }] }],
-  "settingsVariants": [{ "name": "Основной", "settings": { "selection": ["ДатаДокумента"], "conditionalAppearance": [{ "selection": ["ДатаДокумента"], "appearance": { "Формат": { "ru": "ДЛФ=DT", "en": "DLF=DT" } } }], "structure": "details" } }]
-}

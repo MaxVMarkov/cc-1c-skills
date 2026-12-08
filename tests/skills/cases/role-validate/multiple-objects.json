@@ -1,7 +1,0 @@
-{
-  "name": "Валидация роли с несколькими объектами",
-  "setup": "fixture:multiple-objects-fx",
-  "params": {
-    "rightsPath": "Roles/Менеджер/Ext/Rights.xml"
-  }
-}

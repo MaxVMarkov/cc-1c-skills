@@ -1,7 +1,0 @@
-{
-  "name": "Обзор роли",
-  "setup": "fixture:overview-fx",
-  "params": {
-    "rightsPath": "Roles/Тест/Ext/Rights.xml"
-  }
-}

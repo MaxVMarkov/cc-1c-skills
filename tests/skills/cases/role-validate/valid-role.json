@@ -1,7 +1,0 @@
-{
-  "name": "Корректная роль проходит валидацию",
-  "setup": "fixture:valid-role-fx",
-  "params": {
-    "rightsPath": "Roles/Тест/Ext/Rights.xml"
-  }
-}

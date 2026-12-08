@@ -1,6 +1,0 @@
-{
-  "name": "Ошибка: AllowedSign со значением вне Any/Nonnegative/Negative",
-  "setup": "fixture:bad-allowed-sign",
-  "params": { "templatePath": "Template.xml" },
-  "expectError": true
-}

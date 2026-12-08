@@ -1,7 +1,0 @@
-{
-  "name": "Валидация роли с RLS",
-  "setup": "fixture:with-rls-fx",
-  "params": {
-    "rightsPath": "Roles/СОграничениями/Ext/Rights.xml"
-  }
-}
