@@ -458,6 +458,162 @@ def render_fresh_skeleton(tmp_ext, cfg_dir, rec):
         raise RuntimeError("cfe-borrow не создал ожидаемый Form.xml: " + rec["temp_rel"])
     return path
 
+def md_property_name(el):
+    props = child_local(el, "Properties")
+    if props is None:
+        return None
+    nm = child_local(props, "Name")
+    if nm is None:
+        return None
+    val = norm_text(nm.text)
+    return val or None
+
+def object_metadata_maps(meta_path):
+    attrs = {}
+    ts = {}
+    ts_attrs = {}
+    root = parse_xml(meta_path)
+    obj = None
+    for c in root:
+        if isinstance(c.tag, str):
+            obj = c
+            break
+    if obj is None:
+        return attrs, ts, ts_attrs
+    co = child_local(obj, "ChildObjects")
+    if co is None:
+        return attrs, ts, ts_attrs
+    for c in co:
+        if not isinstance(c.tag, str):
+            continue
+        ln = localname(c)
+        name = md_property_name(c)
+        if not name:
+            continue
+        low = name.lower()
+        if ln == "TabularSection":
+            ts[low] = c.get("uuid") or ""
+            tco = child_local(c, "ChildObjects")
+            if tco is not None:
+                for tc in tco:
+                    if isinstance(tc.tag, str) and localname(tc) == "Attribute":
+                        tn = md_property_name(tc)
+                        if tn and tc.get("uuid"):
+                            ts_attrs[low + "|" + tn.lower()] = tc.get("uuid")
+        elif ln in ("Attribute", "Dimension", "Resource", "AddressingAttribute",
+                    "AccountingFlag", "ExtDimensionAccountingFlag"):
+            if c.get("uuid"):
+                attrs[low] = c.get("uuid")
+    return attrs, ts, ts_attrs
+
+def extension_visible_maps(meta_path):
+    names = set()
+    ts_cols = {}
+    root = parse_xml(meta_path)
+    obj = None
+    for c in root:
+        if isinstance(c.tag, str):
+            obj = c
+            break
+    if obj is None:
+        return names, ts_cols
+    co = child_local(obj, "ChildObjects")
+    if co is None:
+        return names, ts_cols
+    for c in co:
+        if not isinstance(c.tag, str):
+            continue
+        ln = localname(c)
+        name = md_property_name(c)
+        if not name:
+            continue
+        low = name.lower()
+        if ln == "TabularSection":
+            names.add(low)
+            cols = set()
+            tco = child_local(c, "ChildObjects")
+            if tco is not None:
+                for tc in tco:
+                    if isinstance(tc.tag, str) and localname(tc) == "Attribute":
+                        tn = md_property_name(tc)
+                        if tn:
+                            cols.add(tn.lower())
+            ts_cols[low] = cols
+        elif ln in ("Attribute", "Dimension", "Resource", "AddressingAttribute",
+                    "AccountingFlag", "ExtDimensionAccountingFlag"):
+            names.add(low)
+    return names, ts_cols
+
+def build_path_encoder(rec, ext_dir, cfg_dir, ext_root, old_bf):
+    if rec.get("dir_name") == "CommonForms":
+        return None
+    main_name = base_form_main_attr_name(old_bf)
+    if not main_name:
+        return None
+    e_sec = child_local(ext_root, "Attributes")
+    e_main = find_attr(e_sec, main_name)
+    if e_main is None or not e_main.get("id"):
+        return None
+    base_md = os.path.join(cfg_dir, rec["dir_name"], rec["obj_name"] + ".xml")
+    ext_md = os.path.join(ext_dir, rec["dir_name"], rec["obj_name"] + ".xml")
+    if not os.path.isfile(base_md) or not os.path.isfile(ext_md):
+        return None
+    base_attrs, base_ts, base_ts_attrs = object_metadata_maps(base_md)
+    if not base_attrs and not base_ts:
+        return None
+    visible_names, visible_ts = extension_visible_maps(ext_md)
+    return {
+        "main_name": main_name, "main_id": e_main.get("id"),
+        "base_attrs": base_attrs, "base_ts": base_ts, "base_ts_attrs": base_ts_attrs,
+        "visible_names": visible_names, "visible_ts": visible_ts,
+    }
+
+def encode_path_text(raw, ctx):
+    if not raw or ctx is None:
+        return raw
+    stripped = raw.strip()
+    if not stripped:
+        return raw
+    tilde = stripped.startswith("~")
+    work = stripped[1:] if tilde else stripped
+    parts = work.split(".")
+    if len(parts) < 2 or parts[0].lower() != ctx["main_name"].lower():
+        return raw
+    seg1 = re.sub(r"\[.*$", "", parts[1])
+    s1 = seg1.lower()
+    if s1 in ctx["visible_names"]:
+        if s1 in ctx["visible_ts"] and len(parts) >= 3:
+            seg2 = re.sub(r"\[.*$", "", parts[2]).lower()
+            if seg2 in ctx["visible_ts"][s1]:
+                return raw
+            u1 = ctx["base_ts"].get(s1)
+            u2 = ctx["base_ts_attrs"].get(s1 + "|" + seg2)
+            if u1 and u2 and len(parts) == 3:
+                return ("~" if tilde else "") + ctx["main_id"] + "/0:" + u1 + "/0:" + u2
+        return raw
+    if len(parts) == 2 and s1 in ctx["base_attrs"]:
+        return ("~" if tilde else "") + ctx["main_id"] + "/0:" + ctx["base_attrs"][s1]
+    if len(parts) == 3 and s1 in ctx["base_ts"]:
+        seg2 = re.sub(r"\[.*$", "", parts[2]).lower()
+        u1 = ctx["base_ts"].get(s1)
+        u2 = ctx["base_ts_attrs"].get(s1 + "|" + seg2)
+        if u1 and u2:
+            return ("~" if tilde else "") + ctx["main_id"] + "/0:" + u1 + "/0:" + u2
+    return raw
+
+def apply_path_encoder(fresh_root, ctx):
+    if ctx is None:
+        return
+    for e in fresh_root.iter():
+        if not isinstance(e.tag, str):
+            continue
+        if not localname(e).endswith("DataPath"):
+            continue
+        if e.text:
+            new_val = encode_path_text(e.text, ctx)
+            if new_val != e.text:
+                e.text = new_val
+
 def attr_section_info(part):
     sec = child_local(part, "Attributes")
     attrs = []
@@ -987,6 +1143,12 @@ def merge_form(root_ext, fresh_root):
         if isinstance(c.tag, str) and localname(c) == "BaseForm":
             k_root.remove(c)
     fresh_bf_copy = deepcopy(fresh_bf)
+    root_main_name = base_form_main_attr_name(old_bf)
+    if root_main_name:
+        ext_main = find_attr(child_local(root_ext, "Attributes"), root_main_name)
+        bf_main = find_attr(child_local(fresh_bf_copy, "Attributes"), root_main_name)
+        if ext_main is not None and bf_main is not None and ext_main.get("id"):
+            bf_main.set("id", ext_main.get("id"))
     alloc = IdAllocator(max(1000000, max_ui_element_id(k_root) + 1))
     k_index = {key: rec["node"] for key, rec in build_primary_index(k_root).items()}
 
@@ -1266,6 +1428,8 @@ def main():
                 delta = compute_extension_delta(ext_root)
                 fresh_path = render_fresh_skeleton(tmp_ext, cfg_dir, rec)
                 fresh_root = parse_xml(fresh_path)
+                encoder = build_path_encoder(rec, ext_dir, cfg_dir, ext_root, old_bf)
+                apply_path_encoder(fresh_root, encoder)
                 fresh_bf = find_base_form(fresh_root)
                 if fresh_bf is None:
                     print("[ERROR] " + rec["spec"] + " — свежий скелет без BaseForm", flush=True)
