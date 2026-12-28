@@ -2062,15 +2062,19 @@ def main():
                                       '/DisableStartupDialogs'] + [quote_if_needed(a) for a in extra_args])
         if result.returncode != 0:
             # Причина отказа живёт только в /Out: в консоль пакетный 1cv8 не пишет ничего.
+            load_text = ''
             if os.path.isfile(load_log):
                 try:
                     with io.open(load_log, encoding='utf-8-sig', errors='replace') as fh:
-                        text = fh.read().strip()
-                    if text:
-                        print(text)
+                        load_text = fh.read().strip()
+                    if load_text:
+                        print(load_text)
                 except Exception:
                     pass
             print_platform_output(result)
+            if 'Не найдена лицензия' in load_text or 'Не обнаружен ключ защиты' in load_text:
+                print('Hint: файловой базе нужна лицензия — передайте -AdditionalV8Arguments /UseHwLicenses+ '
+                      '(или v8args с /UseHwLicenses+ в записи базы .v8-project.json)')
             print(f'Failed to load config (code: {result.returncode})', file=sys.stderr)
             sys.exit(1)
 

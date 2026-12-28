@@ -2302,8 +2302,15 @@ if ($needCfg) {
 	$loadArgs = "DESIGNER /F`"$TempBasePath`" /LoadConfigFromFiles `"$cfgDir`" /Out `"$loadLog`" /DisableStartupDialogs" + $extraArgString
 	$proc = Invoke-PlatformProcess $V8Path @($loadArgs) -PreQuoted
 	if ($proc.ExitCode -ne 0) {
-		if (Test-Path $loadLog) { Get-Content $loadLog -Raw -ErrorAction SilentlyContinue | Write-Host }
+		$loadText = ''
+		if (Test-Path $loadLog) {
+			$loadText = Get-Content $loadLog -Raw -ErrorAction SilentlyContinue
+			if ($loadText) { $loadText | Write-Host }
+		}
 		Write-PlatformOutput $proc.Output
+		if ($loadText -match 'Не найдена лицензия|Не обнаружен ключ защиты') {
+			Write-Host "Hint: файловой базе нужна лицензия — передайте -AdditionalV8Arguments /UseHwLicenses+ (или v8args с /UseHwLicenses+ в записи базы .v8-project.json)"
+		}
 		Write-Error "Failed to load config (code: $($proc.ExitCode))"
 		exit 1
 	}

@@ -34,7 +34,13 @@ param(
     [string]$ProgId,
 
     [string]$Separator = ' | ',
-    [string]$OutFile
+    [string]$OutFile,
+
+    # Сохранить двоичное значение (ХранилищеЗначения / ДвоичныеДанные) первой строки в файл.
+    [string]$BinaryOut,
+
+    # Номер колонки для -BinaryOut, с нуля: имена колонок через COM не отдаются.
+    [int]$BinaryColumn = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +53,18 @@ function Fail([string]$message) {
     Write-Host "[ERROR] $message"
     if ($OutFile) { Write-Output $script:lines }
     exit 1
+}
+
+function Save-BinaryValue([object]$value, [string]$file) {
+    if ($null -eq $value) { throw 'Пустое значение: сохранять нечего.' }
+    $bytes = $value
+    # ХранилищеЗначения отдаёт содержимое методом Get(); у ДвоичныхДанных его нет.
+    try { $inner = $value.Get() } catch { $inner = $null }
+    if ($null -ne $inner) { $bytes = $inner }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    try { $bytes.Write($full) | Out-Null } catch { throw "Не удалось записать '$full': $($_.Exception.Message)" }
 }
 
 # --- Реестр баз и запись базы -------------------------------------------------
@@ -181,17 +199,30 @@ try {
     }
 
     $sel = $q.Execute().Choose()
+    $binarySaved = $false
     while ($sel.Next()) {
         if ($rows -ge $MaxRows) { break }
         $row = $sel
         $values = @()
         for ($j = 0; $j -lt 64; $j++) {
             try { $v = $row.Get($j) } catch { break }
+            if ($BinaryOut -and $j -eq $BinaryColumn) {
+                if (-not $binarySaved) {
+                    Save-BinaryValue $v $BinaryOut
+                    $binarySaved = $true
+                }
+                $values += "<двоичные данные: $BinaryOut>"
+                continue
+            }
             $values += ([string]$v)
         }
         Out ($values -join $Separator)
         $rows++
     }
+    if ($BinaryOut -and -not $binarySaved) {
+        Fail "Двоичное значение не найдено: колонка $BinaryColumn (строк: $rows)."
+    }
+    if ($BinaryOut) { Write-Host "Двоичное значение сохранено: $BinaryOut (колонка $BinaryColumn)" }
     if ($rows -eq 0) { Out 'строк: 0' }
 } catch {
     $msg = $_.Exception.Message
