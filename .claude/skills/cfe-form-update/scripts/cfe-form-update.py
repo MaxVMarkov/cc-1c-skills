@@ -17,6 +17,15 @@ COMPANION_TAGS = {
     "ViewStatusAddition", "SearchControlAddition",
 }
 SKIP_COMPARE_TAGS = {"ChoiceParameterLinks", "TypeLink"}
+SOURCE_IGNORE_PROPS = {"CommandName", "CommandSet", "ChoiceParameterLinks", "TypeLink", "Width"}
+SOURCE_DATA_PATH_PROPS = {
+    "DataPath", "TitleDataPath", "FooterDataPath", "HeaderDataPath",
+    "MultipleValueDataPath", "MultipleValuePresentDataPath", "RowPictureDataPath",
+}
+SOURCE_STD_PATH_ALIASES = {
+    "number": "Номер", "date": "Дата", "ref": "Ссылка",
+    "description": "Наименование", "code": "Код", "deletionmark": "ПометкаУдаления",
+}
 FORM_STRUCTURAL_SECTIONS = {
     "Events", "Attributes", "Commands", "Parameters", "CommandInterface", "BaseForm",
 }
@@ -203,6 +212,56 @@ def prop_diff_keys(elem_a, elem_b, root=False):
             keys.append(k)
     return keys, ma, mb
 
+def normalize_source_data_path(node):
+    if node is None:
+        return ""
+    text = norm_text(node.text or "")
+    if text.startswith("~"):
+        text = text[1:]
+    parts = text.split(".")
+    for i in range(1, len(parts)):
+        seg = parts[i]
+        low = seg.lower()
+        if low in SOURCE_STD_PATH_ALIASES and ":" not in seg and "/" not in seg:
+            parts[i] = SOURCE_STD_PATH_ALIASES[low]
+    return ".".join(parts)
+
+def source_prop_equiv(key, node_a, node_b):
+    if key in SOURCE_DATA_PATH_PROPS:
+        if node_a is None or node_b is None:
+            return True
+        return normalize_source_data_path(node_a) == normalize_source_data_path(node_b)
+    va = canon_node(node_a, ignore_id=True, tilde=True) if node_a is not None else None
+    vb = canon_node(node_b, ignore_id=True, tilde=True) if node_b is not None else None
+    if va == vb:
+        return True
+    if key == "HorizontalStretch" and (va is None or vb is None):
+        return (va or vb) == "<HorizontalStretch>false</>"
+    if key == "ChoiceHistoryOnInput" and (va is None or vb is None):
+        return (va or vb) == "<ChoiceHistoryOnInput>DontUse</>"
+    if key in ("ReadOnly", "Title") and (va is None or vb is None):
+        return True
+    return False
+
+def source_prop_diff_keys(elem_a, elem_b, root=False):
+    ma = prop_map(elem_a, root=root)
+    mb = prop_map(elem_b, root=root)
+    keys = []
+    for k in sorted(set(ma) | set(mb)):
+        if root:
+            if k == "CommandSet":
+                continue
+            va = canon_node(ma[k], ignore_id=True, tilde=True) if k in ma else None
+            vb = canon_node(mb[k], ignore_id=True, tilde=True) if k in mb else None
+            if va != vb:
+                keys.append(k)
+        else:
+            if k in SOURCE_IGNORE_PROPS:
+                continue
+            if not source_prop_equiv(k, ma.get(k), mb.get(k)):
+                keys.append(k)
+    return keys, ma, mb
+
 def read_events(node):
     res = []
     ev = child_local(node, "Events")
@@ -241,6 +300,8 @@ def companion_canon(node):
         parts.append(t)
     for c in node:
         if not isinstance(c.tag, str):
+            continue
+        if localname(c) in ("CommandName", "CommandSet"):
             continue
         s = companion_canon(c)
         if s:
@@ -633,10 +694,17 @@ def source_attr_changes(old_bf, fresh_bf):
     _, o_attrs, o_ca = attr_section_info(old_bf)
     _, n_attrs, n_ca = attr_section_info(fresh_bf)
     om = {a.get("name").lower(): a for a in o_attrs}
+    main_names = set()
+    for part in (old_bf, fresh_bf):
+        mname = base_form_main_attr_name(part)
+        if mname:
+            main_names.add(mname.lower())
     changed = []
     for a in n_attrs:
         nm = a.get("name")
         key = nm.lower()
+        if key in main_names:
+            continue
         if key not in om:
             changed.append(nm)
         elif canon_node(a, ignore_id=True, tilde=True) != canon_node(om[key], ignore_id=True, tilde=True):
@@ -666,20 +734,21 @@ def source_changes(old_bf, fresh_bf):
         diffs = []
         if localname(a) != localname(b):
             diffs.append("тип")
-        pd, _, _ = prop_diff_keys(a, b)
+        pd, _, _ = source_prop_diff_keys(a, b)
         diffs.extend(pd)
-        if (a.get("id") or "") != (b.get("id") or ""):
-            diffs.append("id")
         if read_events(a) != read_events(b):
             diffs.append("Events")
         if diffs:
             changed[key] = {"name": b.get("name"), "props": diffs, "bf_node": a, "fresh_node": b}
-    root_props_diff, _, _ = prop_diff_keys(old_bf, fresh_bf, root=True)
+    root_props_diff, _, _ = source_prop_diff_keys(old_bf, fresh_bf, root=True)
     attrs_changed = source_attr_changes(old_bf, fresh_bf)
-    old_sig = canon_node(old_bf, ignore_id=False, drop_tags=SKIP_COMPARE_TAGS | {"Attributes"}, tilde=True)
-    fresh_sig = canon_node(fresh_bf, ignore_id=False, drop_tags=SKIP_COMPARE_TAGS | {"Attributes"}, tilde=True)
-    tree_changed = old_sig != fresh_sig
-    stale = tree_changed or bool(attrs_changed)
+    companions_changed = False
+    for key in oi:
+        if key in ni and companion_delta_tags(oi[key]["node"], ni[key]["node"]):
+            companions_changed = True
+            break
+    tree_changed = companions_changed
+    stale = bool(added or removed or changed or root_props_diff or attrs_changed or companions_changed)
     return {
         "added": added, "removed": removed, "changed": changed,
         "root_props": root_props_diff, "attrs_changed": attrs_changed,
